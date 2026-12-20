@@ -1,5 +1,7 @@
 # 睡觉通（SleepThough）
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 基于 Kotlin + Jetpack Compose 开发的 Android 课程/群聊自动签到应用，采用深色 Material 3 界面设计，支持多账号免登录切换、每周自动签到计划、独立签退策略与百度地图选点。
 
 ## 核心特点
@@ -151,6 +153,12 @@
 - `INTERNET` / `ACCESS_NETWORK_STATE`：网络请求与状态检测
 - `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`：位置签到选点与定位
 - `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` / `POST_NOTIFICATIONS` / `WAKE_LOCK` / `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` / `DISABLE_KEYGUARD`：自动签到前台服务、通知与保活
+
+## 开源协议
+
+本项目源代码基于 [GNU General Public License v3.0（GPL-3.0）](LICENSE) 开源。你可以在遵守该协议的前提下自由使用、修改和分发；衍生作品同样须以 GPL-3.0 开源。
+
+第三方依赖库（如 AndroidX / Jetpack Compose、OkHttp、Jsoup、ZXing、Baidu Map Android SDK 等）遵循其各自的开源或服务协议。
 
 ## 免责声明
 
