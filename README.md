@@ -20,20 +20,20 @@
 
 <table>
   <tr>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/01-login.jpg" width="200" alt="账号登录与多账号" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/01-login.jpg" width="180" alt="账号登录与多账号" /><br />
       <sub><b>账号登录</b><br />多账号、免登录切换、Cookie 本地保存</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/02-course-tab.jpg" width="200" alt="课程签到主界面" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/02-course-tab.jpg" width="180" alt="课程签到主界面" /><br />
       <sub><b>课程签到</b><br />汇总进行中课程签到，右上角手动刷新</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/03-group-tab.jpg" width="200" alt="群聊签到主界面" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/03-group-tab.jpg" width="180" alt="群聊签到主界面" /><br />
       <sub><b>群聊签到</b><br />刷新群列表或手动填写提交群签到</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/04-records-tab.jpg" width="200" alt="签到记录" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/04-records-tab.jpg" width="180" alt="签到记录" /><br />
       <sub><b>签到记录</b><br />本地保留最近 200 条签到记录</sub>
     </td>
   </tr>
@@ -45,12 +45,12 @@
 
 <table>
   <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/05-auto-schedule.jpg" width="240" alt="自动签到每周计划" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/05-auto-schedule.jpg" width="180" alt="自动签到每周计划" /><br />
       <sub><b>每周计划总览</b><br />周一至周日总览、全局默认设置与运行开关</sub>
     </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/06-slot-basic.jpg" width="240" alt="时间段基础设置" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/06-slot-basic.jpg" width="180" alt="时间段基础设置" /><br />
       <sub><b>时间段基础设置</b><br />滚轮选择起止时间，独立控制本段开关</sub>
     </td>
   </tr>
@@ -62,20 +62,20 @@
 
 <table>
   <tr>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/07-course-location.jpg" width="200" alt="课程位置签到地点" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/07-course-location.jpg" width="180" alt="课程位置签到地点" /><br />
       <sub><b>位置签到地点</b><br />地图回填、已保存地点与 BD-09 输入</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/08-course-photo.jpg" width="200" alt="拍照签到照片" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/08-course-photo.jpg" width="180" alt="拍照签到照片" /><br />
       <sub><b>拍照签到照片</b><br />相册预选上传，支持 objectId 填入</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/09-signout-modes.jpg" width="200" alt="签退处理方式" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/09-signout-modes.jpg" width="180" alt="签退处理方式" /><br />
       <sub><b>签退处理方式</b><br />普通/位置/拍照签退，成功后自动关闭</sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/10-signout-strategy.jpg" width="200" alt="签退策略与轮询" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/10-signout-strategy.jpg" width="180" alt="签退策略与轮询" /><br />
       <sub><b>签退策略与轮询</b><br />独立间隔计时与可选补充签退时间段</sub>
     </td>
   </tr>
@@ -87,12 +87,12 @@
 
 <table>
   <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/11-group-settings.jpg" width="240" alt="群聊签到运行设置" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/11-group-settings.jpg" width="180" alt="群聊签到运行设置" /><br />
       <sub><b>运行设置与刷新间隔</b><br />支持复用默认或单独设置，独立计时轮询</sub>
     </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/12-group-location.jpg" width="240" alt="群位置签到地点" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/12-group-location.jpg" width="180" alt="群位置签到地点" /><br />
       <sub><b>群位置签到地点</b><br />未设置时回退课程地点，支持备注收藏</sub>
     </td>
   </tr>
@@ -104,16 +104,16 @@
 
 <table>
   <tr>
-    <td align="center" width="33%">
-      <img src="docs/screenshots/13-baidu-map-picker.jpg" width="220" alt="百度地图选点" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/13-baidu-map-picker.jpg" width="180" alt="百度地图选点" /><br />
       <sub><b>百度地图选点</b><br />搜索选点、BD-09 坐标与附近地点切换</sub>
     </td>
-    <td align="center" width="33%">
-      <img src="docs/screenshots/14-baidu-ak-step1-2.jpg" width="220" alt="启用百度地图第1-2步" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/14-baidu-ak-step1-2.jpg" width="180" alt="启用百度地图第1-2步" /><br />
       <sub><b>自备 AK · 第 1~2 步</b><br />一键复制包名与 SHA1，按指引创建 AK</sub>
     </td>
-    <td align="center" width="33%">
-      <img src="docs/screenshots/15-baidu-ak-step3.jpg" width="220" alt="启用百度地图第3步" /><br />
+    <td align="center" valign="top">
+      <img src="docs/screenshots/15-baidu-ak-step3.jpg" width="180" alt="启用百度地图第3步" /><br />
       <sub><b>自备 AK · 第 3 步</b><br />仅勾选必需服务，Keystore 加密存本机</sub>
     </td>
   </tr>
