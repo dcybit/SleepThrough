@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">睡觉通</string>
+    <string name="refresh_channel_name">自动签到</string>
+    <string name="refresh_notification_title">自动签到运行中</string>
+    <string name="refresh_notification_text">正在按计划刷新课程签到</string>
+    <string name="refresh_stop_action">停止</string>
+    <string name="permission_location_rationale">位置签到需要您的位置信息</string>
+</resources>

@@ -1,0 +1,152 @@
+[
+  {
+    "featureType": "all",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#A8B6CC" }
+  },
+  {
+    "featureType": "all",
+    "elementType": "labels.text.stroke",
+    "stylers": { "color": "#0B1018" }
+  },
+  {
+    "featureType": "land",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#0B1018" }
+  },
+  {
+    "featureType": "land",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#0A0F16" }
+  },
+  {
+    "featureType": "land",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#A8B6CC" }
+  },
+  {
+    "featureType": "water",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#081726" }
+  },
+  {
+    "featureType": "water",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#12324F" }
+  },
+  {
+    "featureType": "green",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#0F2020" }
+  },
+  {
+    "featureType": "green",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#1B3A3A" }
+  },
+  {
+    "featureType": "building",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#141D2A" }
+  },
+  {
+    "featureType": "highway",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#2C3B52" }
+  },
+  {
+    "featureType": "highway",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#3B4E6B" }
+  },
+  {
+    "featureType": "highway",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#C7D5EA" }
+  },
+  {
+    "featureType": "highway",
+    "elementType": "labels.text.stroke",
+    "stylers": { "color": "#0B1018" }
+  },
+  {
+    "featureType": "arterial",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#243247" }
+  },
+  {
+    "featureType": "arterial",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#243247" }
+  },
+  {
+    "featureType": "arterial",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#B7C6DC" }
+  },
+  {
+    "featureType": "arterial",
+    "elementType": "labels.text.stroke",
+    "stylers": { "color": "#0B1018" }
+  },
+  {
+    "featureType": "local",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#1A2534" }
+  },
+  {
+    "featureType": "local",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#93A4BC" }
+  },
+  {
+    "featureType": "railway",
+    "elementType": "geometry.fill",
+    "stylers": { "visibility": "off" }
+  },
+  {
+    "featureType": "railway",
+    "elementType": "geometry.stroke",
+    "stylers": { "visibility": "off" }
+  },
+  {
+    "featureType": "subway",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#2B5C8A" }
+  },
+  {
+    "featureType": "subway",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#2B5C8A" }
+  },
+  {
+    "featureType": "boundary",
+    "elementType": "geometry.fill",
+    "stylers": { "color": "#1E3A5F" }
+  },
+  {
+    "featureType": "boundary",
+    "elementType": "geometry.stroke",
+    "stylers": { "color": "#2A4E7A" }
+  },
+  {
+    "featureType": "poilabel",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#D5E2F5" }
+  },
+  {
+    "featureType": "poilabel",
+    "elementType": "labels.text.stroke",
+    "stylers": { "color": "#0B1018" }
+  },
+  {
+    "featureType": "districtlable",
+    "elementType": "labels.text.fill",
+    "stylers": { "color": "#7CB8FF" }
+  },
+  {
+    "featureType": "districtlable",
+    "elementType": "labels.text.stroke",
+    "stylers": { "color": "#0B1018" }
+  }
+]
