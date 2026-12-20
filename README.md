@@ -1,21 +1,128 @@
 # 睡觉通（SleepThough）
 
-基于 Kotlin + Jetpack Compose 开发的 Android 课程/群聊签到辅助应用。
+基于 Kotlin + Jetpack Compose 开发的 Android 课程/群聊自动签到应用，采用深色 Material 3 界面设计，支持多账号免登录切换、每周自动签到计划、独立签退策略与百度地图选点。
 
-## 功能概览
+## 核心特点
 
-- **多账号管理**：支持保存多个账号并免登录切换，按账号隔离 Cookie 与配置（DataStore 持久化）。
-- **多种签到类型**：支持普通签到、位置签到、拍照签到（含拍照+位置）、二维码签到（离线 ZXing 图片识别）、手势签到、签到码签到，以及独立签退 / 下课签退。
-- **课程与群聊签到**：支持课程签到与群聊签到（课程群聊与普通群聊分别走对应流程）。
-- **自动签到计划**：支持按每周（周一至周日）配置自动签到时间段，支持全局默认设置与时间段独立配置、课程签退策略、前台服务保活与自动轮询（30 秒 ~ 15 分钟间隔并附加随机延迟）。
-- **签到记录**：使用 Room 本地数据库记录签到日志。
-- **百度地图选点**：集成百度地图 Android SDK（仅引入地图、检索与基础工具模块，仅保留 `arm64-v8a`）。
+- **多账号隔离与免登录切换**：支持保存多个账号，在顶部栏一键切换；账号与 Cookie 按账号隔离并仅保存在本机（DataStore 持久化）。
+- **多种签到与签退类型**：支持普通签到、位置签到、拍照签到（含拍照+位置）、二维码签到（离线 ZXing 图片识别）、手势签到、签到码签到，以及普通/位置/拍照签退与下课签退。
+- **每周计划与细粒度配置**：按周一至周日编排自动签到时间段；每个时间段既可复用全局默认配置，也可独立覆盖课程/群聊的地点、照片、范围与轮询策略。
+- **独立计时 + 随机延迟轮询**：课程签到、群聊签到与签退策略各自独立计时，支持 30 秒 ~ 15 分钟刷新间隔，每次刷新额外附加 1~15 秒随机延迟；前台服务保活运行。
+- **本地记录与隐私优先**：使用 Room 本地数据库留存最近 200 条签到记录；百度地图 AK 由用户在软件内自填，经 Android Keystore（AES-256-GCM）加密后仅保存于本机。
+
+## 界面预览
+
+### 1. 核心界面与多账号
+
+深色极简底部四栏布局，登录后即可在左上角快速切换已保存账号；课程与群聊分开管理，签到结果自动落库便于追溯。
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/01-login.jpg" width="200" alt="账号登录与多账号" /><br />
+      <sub><b>账号登录</b><br />多账号、免登录切换、Cookie 本地保存</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/02-course-tab.jpg" width="200" alt="课程签到主界面" /><br />
+      <sub><b>课程签到</b><br />汇总进行中课程签到，右上角手动刷新</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/03-group-tab.jpg" width="200" alt="群聊签到主界面" /><br />
+      <sub><b>群聊签到</b><br />刷新群列表或手动填写提交群签到</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/04-records-tab.jpg" width="200" alt="签到记录" /><br />
+      <sub><b>签到记录</b><br />本地保留最近 200 条签到记录</sub>
+    </td>
+  </tr>
+</table>
+
+### 2. 自动签到 · 每周计划与时间段
+
+以每周计划为主体管理自动签到，支持查看每日时间段启用情况与底部常驻运行状态控制；添加时间段时通过滚轮直观设定起止时间。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/05-auto-schedule.jpg" width="240" alt="自动签到每周计划" /><br />
+      <sub><b>每周计划总览</b><br />周一至周日总览、全局默认设置与运行开关</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/06-slot-basic.jpg" width="240" alt="时间段基础设置" /><br />
+      <sub><b>时间段基础设置</b><br />滚轮选择起止时间，独立控制本段开关</sub>
+    </td>
+  </tr>
+</table>
+
+### 3. 课程签到 · 位置、照片与签退策略
+
+支持为课程签到单独指定位置（BD-09 坐标与常用地点备注）和预上传照片（未设置时自动回退默认照片或已注册人脸照片）；签退支持普通/位置/拍照模式、完成后自动关闭、独立刷新间隔以及可选的补充签退时间段。
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/07-course-location.jpg" width="200" alt="课程位置签到地点" /><br />
+      <sub><b>位置签到地点</b><br />地图回填、已保存地点与 BD-09 输入</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/08-course-photo.jpg" width="200" alt="拍照签到照片" /><br />
+      <sub><b>拍照签到照片</b><br />相册预选上传，支持 objectId 填入</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/09-signout-modes.jpg" width="200" alt="签退处理方式" /><br />
+      <sub><b>签退处理方式</b><br />普通/位置/拍照签退，成功后自动关闭</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/screenshots/10-signout-strategy.jpg" width="200" alt="签退策略与轮询" /><br />
+      <sub><b>签退策略与轮询</b><br />独立间隔计时与可选补充签退时间段</sub>
+    </td>
+  </tr>
+</table>
+
+### 4. 群聊签到 · 独立配置与地点管理
+
+群聊签到支持“复用默认”与“本时间段单独设置”两种模式，刷新间隔（30 秒 ~ 15 分钟 + 1~15 秒随机延迟）与课程签到互不干扰；未单独设置群位置时自动回退课程位置签到地点。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/11-group-settings.jpg" width="240" alt="群聊签到运行设置" /><br />
+      <sub><b>运行设置与刷新间隔</b><br />支持复用默认或单独设置，独立计时轮询</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/12-group-location.jpg" width="240" alt="群位置签到地点" /><br />
+      <sub><b>群位置签到地点</b><br />未设置时回退课程地点，支持备注收藏</sub>
+    </td>
+  </tr>
+</table>
+
+### 5. 百度地图选点与自备 AK 引导
+
+内置百度地图选点页，支持关键字搜索、地图拖动选点、BD-09 坐标解析与附近地点快捷切换；应用不内置任何 AK，首次使用时提供清晰的三步引导，一键复制包名与签名 SHA1 即可完成配置。
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/13-baidu-map-picker.jpg" width="220" alt="百度地图选点" /><br />
+      <sub><b>百度地图选点</b><br />搜索选点、BD-09 坐标与附近地点切换</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/14-baidu-ak-step1-2.jpg" width="220" alt="启用百度地图第1-2步" /><br />
+      <sub><b>自备 AK · 第 1~2 步</b><br />一键复制包名与 SHA1，按指引创建 AK</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/15-baidu-ak-step3.jpg" width="220" alt="启用百度地图第3步" /><br />
+      <sub><b>自备 AK · 第 3 步</b><br />仅勾选必需服务，Keystore 加密存本机</sub>
+    </td>
+  </tr>
+</table>
 
 ## 百度地图 AK 配置说明
 
 本应用**不内置**任何百度地图 AK：
 
-- 用户需自行在百度地图开放平台申请 Android 端 AK，并在软件内填写配置；
+- 用户需自行在百度地图开放平台创建 `Android SDK` 应用（包名 `com.cx.sign` 与签名 SHA1 可在软件引导页一键复制）；
+- 仅需勾选**地图 SDK**、**地点检索**与**逆地理编码**三项必需服务，无需勾选定位、导航、路线规划等服务以减少配额消耗；
 - AK 使用 Android Keystore 中的 AES-256-GCM 密钥加密后仅保存在本机应用私有存储中，不会随包分发或上传服务器；
 - 卸载重装或更换签名后若无法解密，应用会视为未配置并提示重新填写。
 
