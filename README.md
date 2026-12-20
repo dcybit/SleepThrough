@@ -1,4 +1,4 @@
-# 睡觉通（SleepThough）
+# 睡觉通（SleepThrough）
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
@@ -132,7 +132,7 @@
 
 ## 下载安装
 
-前往本仓库的 [Releases](https://github.com/dcybit/SleepThough/releases) 页面下载最新版本的 `SleepThough.apk` 安装使用。
+前往本仓库的 [Releases](https://github.com/dcybit/SleepThrough/releases) 页面下载最新版本的 `SleepThrough.apk` 安装使用。
 
 - **当前版本**：`v1.3`（`versionCode = 4`）
 - **最低系统**：Android 8.0（API 26）
