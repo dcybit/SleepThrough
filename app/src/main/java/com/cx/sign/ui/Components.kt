@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +23,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,8 +50,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.cx.sign.ui.theme.CxColors
 import com.cx.sign.ui.theme.SignColors
 
@@ -106,8 +114,8 @@ fun CxPrimaryButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = containerColor,
             contentColor = contentColor,
-            disabledContainerColor = CxColors.SurfaceHigh,
-            disabledContentColor = CxColors.TextTertiary
+            disabledContainerColor = CxColors.DisabledSurface,
+            disabledContentColor = CxColors.DisabledContent
         )
     ) {
         if (loading) {
@@ -147,11 +155,12 @@ fun CxSecondaryButton(
         modifier = modifier.height(minHeight),
         shape = RoundedCornerShape(12.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-        border = BorderStroke(1.dp, if (enabled) borderColor else CxColors.Border),
+        border = BorderStroke(1.dp, if (enabled) borderColor else CxColors.DisabledBorder),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = CxColors.Background,
             contentColor = contentColor,
-            disabledContentColor = CxColors.TextTertiary
+            disabledContainerColor = CxColors.DisabledSurfaceAlt,
+            disabledContentColor = CxColors.DisabledContent
         )
     ) {
         if (loading) {
@@ -282,7 +291,9 @@ fun CxChip(
     text: String,
     modifier: Modifier = Modifier,
     emphasized: Boolean = false,
-    color: Color? = null
+    color: Color? = null,
+    fontSize: TextUnit = 11.sp,
+    maxLines: Int = Int.MAX_VALUE
 ) {
     val bg = when {
         color != null -> color.copy(alpha = 0.15f)
@@ -307,11 +318,80 @@ fun CxChip(
     ) {
         Text(
             text = text,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            fontSize = fontSize,
+            lineHeight = (fontSize.value * 1.35f).sp,
             fontWeight = FontWeight.Medium,
-            color = fg
+            color = fg,
+            maxLines = maxLines,
+            overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis
         )
+    }
+}
+
+/**
+ * 「文字 · 文字」形式的统一展示：
+ * 第一段保持普通文字，点后的各段分别用胶囊框起来（文字 [文字]）。
+ * 文本中不含 " · " 时与普通 Text 完全一致。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun CxDotText(
+    text: String,
+    modifier: Modifier = Modifier,
+    fontSize: TextUnit = 11.sp,
+    color: Color = CxColors.TextTertiary,
+    fontWeight: FontWeight? = null,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+    chipColor: Color? = null,
+    chipFontSize: TextUnit? = null,
+    chipMaxLines: Int = 2,
+    maxLines: Int = Int.MAX_VALUE
+) {
+    val parts = text.split(" · ").map { it.trim() }.filter { it.isNotEmpty() }
+    if (parts.size <= 1) {
+        Text(
+            text = text,
+            modifier = modifier,
+            fontSize = fontSize,
+            color = color,
+            fontWeight = fontWeight,
+            lineHeight = lineHeight,
+            maxLines = maxLines,
+            overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis
+        )
+    } else {
+        val baseSp = if (fontSize.isSp) fontSize.value else 11f
+        val chipSize = chipFontSize ?: when {
+            baseSp >= 18f -> 13.sp
+            baseSp >= 13f -> 11.sp
+            else -> 10.sp
+        }
+        FlowRow(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = parts.first(),
+                fontSize = fontSize,
+                color = color,
+                fontWeight = fontWeight,
+                lineHeight = lineHeight,
+                maxLines = maxLines,
+                overflow = if (maxLines == Int.MAX_VALUE) TextOverflow.Clip else TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            )
+            parts.drop(1).forEach { part ->
+                CxChip(
+                    text = part,
+                    color = chipColor,
+                    fontSize = chipSize,
+                    maxLines = chipMaxLines,
+                    modifier = Modifier.align(Alignment.CenterVertically)
+                )
+            }
+        }
     }
 }
 
@@ -386,7 +466,21 @@ fun CxEmptyState(
             .padding(horizontal = 20.dp, vertical = 30.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("○", fontSize = 22.sp, color = CxColors.TextTertiary)
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(CxColors.SurfaceAlt)
+                .border(1.dp, CxColors.Border, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Inbox,
+                contentDescription = null,
+                tint = CxColors.TextTertiary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
         Spacer(Modifier.height(10.dp))
         Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = CxColors.TextPrimary)
         if (hint.isNotBlank()) {
@@ -460,6 +554,67 @@ fun CxAvatar(text: String, size: Dp = 36.dp, inverted: Boolean = false, color: C
 @Composable
 fun CxHairline(modifier: Modifier = Modifier) {
     HorizontalDivider(modifier = modifier, thickness = 1.dp, color = CxColors.Divider)
+}
+
+/** 签到弹窗统一标题：彩色圆角图标徽标 + 标题 + 可选说明，所有签到/预检弹窗共用。 */
+@Composable
+fun SignDialogHeader(
+    title: String,
+    subtitle: String? = null,
+    accent: Color = SignColors.Accent,
+    icon: ImageVector? = null,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(accent.copy(alpha = 0.14f))
+                .border(1.dp, accent.copy(alpha = 0.38f), RoundedCornerShape(11.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = accent
+                )
+            } else {
+                Box(
+                    Modifier
+                        .size(9.dp)
+                        .clip(CircleShape)
+                        .background(accent)
+                )
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            CxDotText(
+                text = title,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = CxColors.TextPrimary,
+                lineHeight = 22.sp,
+                chipFontSize = 11.sp
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                CxDotText(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    color = CxColors.TextSecondary,
+                    lineHeight = 16.sp,
+                    chipFontSize = 10.sp
+                )
+            }
+        }
+    }
 }
 
 /** 底部固定导航栏单项。 */
@@ -554,16 +709,85 @@ fun CxIconButton(
     }
 }
 
-/** 统一弹窗外观（纯黑底、细边框、圆角）。 */
+/** 统一弹窗外观（与签到弹窗一致的圆角、底色与边框）。 */
 @Composable
 fun CxDialogSurface(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(24.dp),
         color = CxColors.Surface,
-        border = BorderStroke(1.dp, CxColors.Border)
+        border = BorderStroke(1.dp, CxColors.BorderStrong.copy(alpha = 0.72f))
     ) {
         Column(Modifier.padding(20.dp), content = content)
+    }
+}
+
+/** 弹窗右上角统一关闭按钮（34dp 圆角方块，与签到弹窗一致）。 */
+@Composable
+fun CxDialogCloseButton(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = CxColors.SurfaceAlt,
+        border = BorderStroke(1.dp, CxColors.Border)
+    ) {
+        Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "关闭",
+                tint = if (enabled) CxColors.TextSecondary else CxColors.TextTertiary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 统一紧凑弹窗（确认 / 说明 / 选择类）：
+ * 与签到弹窗共用 24dp 圆角、36dp 图标徽标 + 17sp 标题 + 34dp 关闭按钮的标题区。
+ */
+@Composable
+fun CxCompactDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    icon: ImageVector? = null,
+    accent: Color = SignColors.Accent,
+    dismissEnabled: Boolean = true,
+    footer: @Composable ColumnScope.() -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Dialog(
+        onDismissRequest = { if (dismissEnabled) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        CxDialogSurface(modifier.fillMaxWidth(0.90f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SignDialogHeader(
+                    title = title,
+                    subtitle = subtitle,
+                    accent = accent,
+                    icon = icon,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                CxDialogCloseButton(onClick = onDismiss, enabled = dismissEnabled)
+            }
+            Spacer(Modifier.height(14.dp))
+            content()
+            Spacer(Modifier.height(16.dp))
+            footer()
+        }
     }
 }
 

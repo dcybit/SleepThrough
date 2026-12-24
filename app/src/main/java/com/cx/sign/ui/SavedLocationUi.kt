@@ -150,7 +150,7 @@ fun LocationQuickActions(
             contentColor = CxColors.Accent
         )
         CxSecondaryButton(
-            text = if (savedCount > 0) "已保存地点 · $savedCount" else "已保存地点",
+            text = if (savedCount > 0) "已保存 ($savedCount)" else "已保存地点",
             onClick = onOpenSaved,
             modifier = Modifier.weight(1f),
             icon = Icons.Filled.Star,
@@ -159,32 +159,14 @@ fun LocationQuickActions(
     }
 }
 
-/** 地点输入栏下方的小字说明：全名格式、6 位小数要求及常用经纬度获取网址。 */
+/**
+ * 地点输入栏下方的小字说明：仅保留格式要求，经纬度获取方式与在线拾取器链接已迁移到「设置 → 帮助」。
+ */
 @Composable
 fun LocationInputHint(
     modifier: Modifier = Modifier,
     containerColor: Color = CxColors.SurfaceAlt
 ) {
-    val linkStyles = TextLinkStyles(style = SpanStyle(color = CxColors.Accent))
-    val hint = remember {
-        buildAnnotatedString {
-            append("全名格式：中国XX省XX市XX区XX（后接街道/地点名），上传时使用全名。\n")
-            append("经纬度精度：保留小数点后 6 位（如 39.916300，不足补 0），坐标系为 BD-09。\n")
-            append("获取经纬度：\n")
-            append("• Google 地图：")
-            withLink(LinkAnnotation.Url("https://www.google.com/maps", linkStyles)) {
-                append("https://www.google.com/maps")
-            }
-            append("\n• 百度地图坐标拾取器（需完成个人开发者认证）：")
-            withLink(LinkAnnotation.Url("https://api.map.baidu.com/lbsapi/getpoint/index.html", linkStyles)) {
-                append("https://api.map.baidu.com/lbsapi/getpoint/index.html")
-            }
-            append("\n• 高德地图坐标拾取器（需完成实名认证）：")
-            withLink(LinkAnnotation.Url("https://lbs.amap.com/tools/picker", linkStyles)) {
-                append("https://lbs.amap.com/tools/picker")
-            }
-        }
-    }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -192,7 +174,9 @@ fun LocationInputHint(
         border = BorderStroke(1.dp, CxColors.Border)
     ) {
         Text(
-            text = hint,
+            text = "全名格式：中国XX省XX市XX区XX（后接街道/地点名），上传时使用全名。\n" +
+                "经纬度：按 BD-09 填写并保留小数点后 6 位（如 39.916300，不足补 0）。\n" +
+                "经纬度获取方式见「设置 → 帮助」。",
             fontSize = 11.sp,
             lineHeight = 17.sp,
             color = CxColors.TextTertiary,
@@ -309,15 +293,13 @@ fun SaveLocationDialog(
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
+                        CxDotText(
                             text = if (sourceLabel == "百度地图") "地点全名 · 来自百度地图" else "地点名称 · 手动填写",
                             fontSize = 11.sp,
                             color = CxColors.TextTertiary,
+                            chipColor = if (sourceLabel == "百度地图") CxColors.Accent else null,
+                            chipFontSize = 10.sp,
                             modifier = Modifier.weight(1f)
-                        )
-                        CxChip(
-                            text = sourceLabel,
-                            color = if (sourceLabel == "百度地图") CxColors.Accent else null
                         )
                     }
                     Spacer(Modifier.height(6.dp))
@@ -460,11 +442,12 @@ fun SavedLocationSheet(
                                 fontWeight = FontWeight.SemiBold,
                                 color = CxColors.TextPrimary
                             )
-                            Text(
+                            CxDotText(
                                 text = "共 ${locations.size} 个 · 点击地点即回填全名与坐标（不上传备注名）",
                                 fontSize = 11.sp,
                                 color = CxColors.TextTertiary,
-                                lineHeight = 15.sp
+                                lineHeight = 15.sp,
+                                chipFontSize = 10.sp
                             )
                         }
                         CxIconButton(

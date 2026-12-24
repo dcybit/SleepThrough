@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -30,22 +31,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import com.cx.sign.data.GroupRefreshSession
+import com.cx.sign.data.LocalGalleryImage
+import com.cx.sign.data.SignPhotoStorage
 import com.cx.sign.network.CxClient
 import com.cx.sign.service.AutoSignRuntime
 import com.cx.sign.service.RefreshService
 import com.cx.sign.ui.HomeScreen
+import com.cx.sign.ui.LocalGalleryPickerDialog
 import com.cx.sign.ui.LoginScreen
 import com.cx.sign.ui.theme.CxColors
 import com.cx.sign.ui.theme.CxTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
 
     lateinit var client: CxClient
     var photoPicked = false
-    var photoResultUri: android.net.Uri? = null
+    var photoResultUri: Uri? = null
 
     private val photoLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         // 取消选择时 uri 为 null，也要把 picked 置为 true，避免调用方一直等到超时
@@ -59,10 +70,52 @@ class MainActivity : ComponentActivity() {
         photoLauncher.launch("image/*")
     }
 
+    /** 当前正在等待用户从应用本地图库选图；非空时 CxRoot 展示 LocalGalleryPickerDialog。 */
+    private var pendingGalleryPick by mutableStateOf<CompletableDeferred<LocalGalleryImage?>?>(null)
+
+    /** 图库选图弹窗空状态点击“去设置导入图片”时置为 true，由 HomeScreen 消费并直接打开设置页。 */
+    var openSettingsRequest by mutableStateOf(false)
+
+    val hasPendingGalleryPick: Boolean
+        get() = pendingGalleryPick != null
+
+    /** 挂起等待用户从软件本地图库选择一张图片；取消或超时返回 null。 */
+    suspend fun pickLocalGalleryImage(): LocalGalleryImage? {
+        val deferred = CompletableDeferred<LocalGalleryImage?>()
+        withContext(Dispatchers.Main.immediate) {
+            val previous = pendingGalleryPick
+            pendingGalleryPick = deferred
+            if (previous != null && !previous.isCompleted) previous.complete(null)
+        }
+        return try {
+            withTimeoutOrNull(300_000L) { deferred.await() }
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            runCatching {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (pendingGalleryPick === deferred) pendingGalleryPick = null
+                    if (!deferred.isCompleted) deferred.complete(null)
+                }
+            }
+        }
+    }
+
+    fun completeGalleryPick(image: LocalGalleryImage?) {
+        val deferred = pendingGalleryPick
+        pendingGalleryPick = null
+        if (deferred != null && !deferred.isCompleted) deferred.complete(image)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         instance = this
         client = CxClient()
+        // 全新的 App 任务/进程入口：重置本次运行周期内的群聊自动刷新与列表缓存。
+        // 系统因配置变更/后台回收而重建（savedInstanceState != null）时保留，避免同一次运行内重复自动刷新。
+        if (savedInstanceState == null) {
+            GroupRefreshSession.reset()
+        }
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -78,17 +131,28 @@ class MainActivity : ComponentActivity() {
             CxApp.instance.settings.migrateLegacyIfNeeded()
             val init = CxApp.instance.settings.state.first()
             CxApp.instance.cookieStore.restore(init.cookiesJson)
-        }
-        // 任务恢复（系统回收进程后重新打开原任务）：继续恢复未失效的前台服务；
-        // 全新任务（手动划掉最近任务 / 强制停止后重开）：即使白名单下服务残留或标记未清，也立即判定用户已关闭并失效。
-        val autoPersisted = RefreshService.isPersistedEnabled(this)
-        val autoRunning = AutoSignRuntime.status.value.running
-        if (savedInstanceState != null) {
-            if (autoPersisted && !autoRunning) {
-                runCatching { RefreshService.startAuto(this) }
+            // 旧版全局自动签到开启状态迁移到当前账号（按账号独立启用集合）
+            if (RefreshService.isPersistedEnabled(this@MainActivity) &&
+                CxApp.instance.settings.getAutoEnabledPhones().isEmpty() &&
+                init.phone.isNotBlank()
+            ) {
+                CxApp.instance.settings.setAutoSignEnabled(init.phone, true)
             }
-        } else if (autoPersisted || autoRunning) {
-            runCatching { RefreshService.stopAuto(this) }
+            // 冷启动清理 files/sign_photos 中已无任何配置/缓存引用的旧照片（保留最近 60 分钟的，避免误删正在编辑中的照片）
+            withContext(Dispatchers.IO) {
+                // 存量图库迁移：历史导入的图片若 >=50KB，启动时压缩到 50KB 以内（幂等，已合格的图片直接跳过）
+                runCatching { CxApp.instance.gallery.ensureAllImagesUnderLimit() }
+                // 冷启动清理 files/sign_photos 中已无任何配置/缓存引用的旧照片（保留最近 60 分钟的，避免误删正在编辑中的照片）
+                runCatching { SignPhotoStorage.cleanupOrphanFiles(this@MainActivity, CxApp.instance.settings) }
+            }
+        }
+        // 未手动清理后台时保持/恢复自动签到：若持久化标记仍在但前台服务未运行（系统回收、厂商清理等），
+// 重新拉起服务；手动划掉最近任务时 RefreshService.onTaskRemoved 已清除标记，不会在这里被误恢复。
+        // 不再在“全新任务启动”时无条件 stopAuto：系统重建任务栈、从桌面重新打开都不应误判为用户关闭。
+        val autoPersisted = RefreshService.isPersistedEnabled(this)
+        val autoRunning = AutoSignRuntime.anyRunning()
+        if (autoPersisted && !autoRunning) {
+            runCatching { RefreshService.startAuto(this) }
         }
 
         setContent {
@@ -132,12 +196,28 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
     }
 
+    override fun onStart() {
+        super.onStart()
+        lastExitWasBackFinish = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 区分「返回键正常退出」与「到最近任务里划掉 App」：后者 isFinishing=false，onTaskRemoved 应停服
+        lastExitWasBackFinish = isFinishing && !isChangingConfigurations
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        pendingGalleryPick?.takeIf { !it.isCompleted }?.complete(null)
+        pendingGalleryPick = null
     }
 
     companion object {
         @Volatile var instance: MainActivity? = null
+
+        /** 最近一次离开前台是否由返回键正常退出触发，用于避免 onTaskRemoved 误停自动签到。 */
+        @Volatile var lastExitWasBackFinish: Boolean = false
     }
 }
 
@@ -195,8 +275,20 @@ private fun CxRoot(activity: MainActivity) {
                 accounts = accounts,
                 context = activity,
                 onPickPhoto = { activity.openPhotoPicker() },
-                onAddAccount = { addingAccount = true }
+                onAddAccount = { addingAccount = true },
+                openSettingsRequest = activity.openSettingsRequest,
+                onOpenSettingsHandled = { activity.openSettingsRequest = false }
             )
         }
+    }
+    if (activity.hasPendingGalleryPick) {
+        LocalGalleryPickerDialog(
+            onPicked = { image -> activity.completeGalleryPick(image) },
+            onDismiss = { activity.completeGalleryPick(null) },
+            onOpenSettings = {
+                activity.completeGalleryPick(null)
+                activity.openSettingsRequest = true
+            }
+        )
     }
 }

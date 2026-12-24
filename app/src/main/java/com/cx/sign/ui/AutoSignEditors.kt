@@ -25,8 +25,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -58,12 +62,14 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import java.time.LocalDate
+import com.cx.sign.CxApp
 import com.cx.sign.data.AccountState
 import com.cx.sign.data.AutoSignConfig
 import com.cx.sign.data.BaiduPlace
@@ -71,14 +77,21 @@ import com.cx.sign.data.SavedLocationCodec
 import com.cx.sign.data.AutoSignSchedule
 import com.cx.sign.data.AutoSignSlot
 import com.cx.sign.data.CourseSignSettings
+import com.cx.sign.data.GroupListOrder
+import com.cx.sign.data.GroupListPrefs
+import com.cx.sign.data.GroupRefreshSession
 import com.cx.sign.data.GroupSignSettings
+import com.cx.sign.data.LocalGalleryImage
+import com.cx.sign.data.groupDisplayName
 import com.cx.sign.data.SavedLocation
 import com.cx.sign.data.SignOutPolicy
 import com.cx.sign.data.SignOutSchedule
 import com.cx.sign.data.SignOutWindow
 import com.cx.sign.network.CxClient
+import com.cx.sign.network.CxHttpClient
 import com.cx.sign.network.GeoCoordinate
 import com.cx.sign.network.GroupBrief
+import com.cx.sign.network.PanUploadBlockedException
 import com.cx.sign.ui.theme.CxColors
 import com.cx.sign.ui.theme.SignColors
 import kotlinx.coroutines.Dispatchers
@@ -109,13 +122,11 @@ internal fun locValid(lat: String, lng: String): Boolean = lat.isNotBlank() && l
 private fun photoSourceLabel(
     own: Boolean,
     effectiveObjectId: String,
-    faceObjectId: String,
     ownLabel: String,
     fallbackLabel: String
 ): String = when {
     own -> ownLabel
     effectiveObjectId.isNotBlank() -> fallbackLabel
-    faceObjectId.isNotBlank() -> "回退已注册的人脸照片"
     else -> "尚未选择照片"
 }
 
@@ -237,25 +248,26 @@ private fun SettingSectionCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    SettingSectionTitle(text = title, accent = accent)
-                    if (!subtitle.isNullOrBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = subtitle,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                            color = CxColors.TextTertiary
-                        )
+            Column {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingSectionTitle(text = title, accent = accent, modifier = Modifier.weight(1f))
+                    if (trailing != null) {
+                        Spacer(Modifier.width(8.dp))
+                        trailing()
                     }
                 }
-                if (trailing != null) {
-                    Spacer(Modifier.width(8.dp))
-                    trailing()
+                if (!subtitle.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = subtitle,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = CxColors.TextTertiary,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
             content()
@@ -461,10 +473,11 @@ private fun LocationSummaryCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        "纬度 ${GeoCoordinate.formatOrRaw(lat)} · 经度 ${GeoCoordinate.formatOrRaw(lng)}",
+                    CxDotText(
+                        text = "纬度 ${GeoCoordinate.formatOrRaw(lat)} · 经度 ${GeoCoordinate.formatOrRaw(lng)}",
                         fontSize = 10.sp,
-                        color = CxColors.TextTertiary
+                        color = CxColors.TextTertiary,
+                        chipFontSize = 10.sp
                     )
                 } else {
                     Text("未设置地点", fontSize = 13.sp, color = CxColors.TextSecondary)
@@ -618,22 +631,37 @@ private fun PhotoSettingSection(
     fallbackLocalPath: String,
     fallbackLabel: String,
     ownLabel: String,
-    faceObjectId: String,
     accent: Color,
     uid: String,
+    phone: String,
     photoPrefix: String,
     onChange: (objectId: String, localPath: String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val uploadClient = remember { CxClient() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    suspend fun accountUploadClient(): CxClient {
+        val st = runCatching { CxApp.instance.settings.getAccountState(phone) }.getOrNull()
+        return if (st != null) CxApp.instance.accountClient(st.phone, st.cookiesJson)
+        else CxClient(accountKey = phone)
+    }
     var uploading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 本次编辑会话里刚选中的“缓存命中”原图信息：缓存 objectId 失效时可一键重新上传换新凭证
+    var cacheHitObjectId by remember { mutableStateOf("") }
+    var cacheHitSourceHash by remember { mutableStateOf("") }
+    var cacheHitImage by remember { mutableStateOf<LocalGalleryImage?>(null) }
     val own = ownObjectId.isNotBlank()
     val effectiveId = if (own) ownObjectId else fallbackObjectId
     val effectivePath = if (own) ownLocalPath else fallbackLocalPath
-    val source = photoSourceLabel(own, effectiveId, faceObjectId, ownLabel, fallbackLabel)
+    val source = photoSourceLabel(own, effectiveId, ownLabel, fallbackLabel)
+    val cacheHitActive = own && cacheHitObjectId.isNotBlank() &&
+        ownObjectId == cacheHitObjectId && cacheHitImage != null
+    fun clearCacheHitMarker() {
+        cacheHitObjectId = ""
+        cacheHitSourceHash = ""
+        cacheHitImage = null
+    }
 
     SettingSectionCard(
         title = title,
@@ -672,7 +700,7 @@ private fun PhotoSettingSection(
                         text = if (effectiveId.isNotBlank()) {
                             "objectId ${effectiveId.take(20)}${if (effectiveId.length > 20) "…" else ""}"
                         } else {
-                            "可提前从相册选择并上传，自动签到直接使用"
+                            "可提前从图库选图并上传，自动签到直接使用"
                         },
                         fontSize = 10.sp,
                         color = CxColors.TextTertiary,
@@ -686,7 +714,7 @@ private fun PhotoSettingSection(
             CxSecondaryButton(
                 text = when {
                     uploading -> "上传中..."
-                    effectiveId.isBlank() -> "从相册选择并上传"
+                    effectiveId.isBlank() -> "从本地图库选择"
                     else -> "更换照片"
                 },
                 loading = uploading,
@@ -700,11 +728,21 @@ private fun PhotoSettingSection(
                     error = null
                     scope.launch {
                         try {
-                            when (val outcome = pickAndUploadSignPhoto(uploadClient, uid, photoPrefix)) {
+                            when (val outcome = pickAndUploadSignPhoto(
+                                accountUploadClient(), uid, photoPrefix, accountKey = phone
+                            )) {
                                 PhotoPickOutcome.Cancelled -> Unit
                                 is PhotoPickOutcome.Failure -> error = outcome.message
                                 is PhotoPickOutcome.Success -> {
-                                    onChange(outcome.photo.objectId, outcome.photo.localPath)
+                                    val pickedPhoto = outcome.photo
+                                    onChange(pickedPhoto.objectId, pickedPhoto.localPath)
+                                    if (pickedPhoto.reusedCache && pickedPhoto.galleryImage != null) {
+                                        cacheHitObjectId = pickedPhoto.objectId
+                                        cacheHitSourceHash = pickedPhoto.sourceHash
+                                        cacheHitImage = pickedPhoto.galleryImage
+                                    } else {
+                                        clearCacheHitMarker()
+                                    }
                                 }
                             }
                         } finally {
@@ -722,6 +760,7 @@ private fun PhotoSettingSection(
                     text = "清空照片",
                     onClick = {
                         error = null
+                        clearCacheHitMarker()
                         onChange("", "")
                     },
                     enabled = !uploading,
@@ -730,14 +769,60 @@ private fun PhotoSettingSection(
                 )
             }
         }
+        if (cacheHitActive) {
+            CxNotice(
+                message = "当前照片复用了此前上传的云盘凭证（未占用新云盘空间）。若签到提示照片/图片/objectId 失效，" +
+                    "可点下方按钮用本地图库原图重新上传换一个新凭证，后续不会再复用失效的缓存 objectId。",
+                tone = SignColors.Warning
+            )
+            CxSecondaryButton(
+                text = if (uploading) "重新上传中..." else "重新上传照片（换新凭证）",
+                loading = uploading,
+                enabled = !uploading,
+                onClick = {
+                    val picked = cacheHitImage ?: return@CxSecondaryButton
+                    if (uploading) return@CxSecondaryButton
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                    uploading = true
+                    error = null
+                    scope.launch {
+                        try {
+                            val fresh = reuploadFromGallerySignPhoto(
+                                client = accountUploadClient(),
+                                uid = uid,
+                                prefix = photoPrefix,
+                                cacheAccount = phone,
+                                picked = picked,
+                                oldObjectId = ownObjectId,
+                                sourceHash = cacheHitSourceHash
+                            )
+                            clearCacheHitMarker()
+                            onChange(fresh.objectId, fresh.localPath)
+                        } catch (e: PanUploadBlockedException) {
+                            error = e.message ?: "学习通云盘拒绝上传（账号未完成实名认证）"
+                        } catch (e: Exception) {
+                            error = CxHttpClient.describeError(e)
+                        } finally {
+                            uploading = false
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = 38.dp,
+                borderColor = SignColors.Warning.copy(alpha = 0.45f),
+                contentColor = SignColors.Warning
+            )
+        }
         CxTextField(
             value = ownObjectId,
             onValueChange = { v ->
                 val trimmed = v.trim()
                 // 手动改写 objectId 时旧的本地预览图已不对应，清掉预览路径
+                clearCacheHitMarker()
                 onChange(v, if (trimmed == ownObjectId) ownLocalPath else "")
             },
-            label = "照片 objectId（选图后自动填入，也可手动填写）",
+            label = "照片 objectId（自动填入或手动填写）",
             enabled = !uploading,
             modifier = Modifier.fillMaxWidth()
         )
@@ -752,19 +837,73 @@ private fun PhotoSettingSection(
 private fun GroupScopeSection(
     chatIds: List<String>,
     uid: String,
+    phone: String,
     accent: Color,
     onChange: (List<String>) -> Unit,
     onError: (String?) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val pickerClient = remember { CxClient() }
+    suspend fun accountPickerClient(): CxClient {
+        val st = runCatching { CxApp.instance.settings.getAccountState(phone) }.getOrNull()
+        return if (st != null) CxApp.instance.accountClient(st.phone, st.cookiesJson)
+        else CxClient(accountKey = phone)
+    }
     var loading by remember { mutableStateOf(false) }
     var groups by remember { mutableStateOf<List<GroupBrief>>(emptyList()) }
     var showPicker by remember { mutableStateOf(false) }
+    var namePrefs by remember { mutableStateOf(GroupListPrefs()) }
+
+    // 目标群聊需要展示实际群聊名称：优先读取本账号已缓存的群名/备注；若还没有群名缓存，
+    // 先从本次运行周期缓存恢复，仍缺失时在后台拉取一次群列表补全（不改变选择结果）。
+    LaunchedEffect(phone, uid) {
+        val settingsStore = CxApp.instance.settings
+        val stored = settingsStore.getGroupListPrefs(phone)
+        val cached = GroupRefreshSession.cachedGroups(phone)
+        var merged = stored
+        if (!cached.isNullOrEmpty()) {
+            merged = GroupListOrder.normalize(cached, stored).prefs
+            if (merged != stored) settingsStore.saveGroupListPrefs(phone, merged)
+        }
+        namePrefs = merged
+        val missingNames = chatIds.any { merged.names[it].isNullOrBlank() }
+        if (chatIds.isNotEmpty() && missingNames) {
+            val res = runCatching { withContext(Dispatchers.IO) { accountPickerClient().listGroups(uid) } }
+            res.onSuccess { fetched ->
+                if (fetched.isNotEmpty()) {
+                    groups = fetched
+                    val latest = settingsStore.getGroupListPrefs(phone)
+                    val mergedPrefs = GroupListOrder.normalize(fetched, latest).prefs
+                    settingsStore.saveGroupListPrefs(phone, mergedPrefs)
+                    namePrefs = mergedPrefs
+                }
+            }
+        }
+    }
+
+    fun persistNamesFrom(fetched: List<GroupBrief>) {
+        if (fetched.isEmpty()) return
+        val nextNames = namePrefs.names + fetched.associate { it.chatId to it.name }
+        val updated = namePrefs.copy(names = nextNames)
+        namePrefs = updated
+        val fetchedIds = fetched.map { it.chatId }.toSet()
+        val phoneKey = phone
+        scope.launch {
+            val settingsStore = CxApp.instance.settings
+            val latest = settingsStore.getGroupListPrefs(phoneKey)
+            val merged = GroupListOrder.normalize(fetched, latest.copy(names = latest.names + nextNames.filterKeys { it in fetchedIds })).prefs
+            // 保留尚未出现在本次拉取结果中的旧选择备注/名称，只补充本次拿到的群名
+            val finalPrefs = merged.copy(
+                remarks = latest.remarks,
+                names = latest.names + fetched.associate { it.chatId to it.name }
+            )
+            settingsStore.saveGroupListPrefs(phoneKey, finalPrefs)
+            namePrefs = finalPrefs
+        }
+    }
 
     SettingSectionCard(
         title = "目标群聊",
-        subtitle = "仅刷新选中的群聊，不再遍历全部群；选择结果会随设置一起保存（可保存到「默认设置」供时间段复用）",
+        subtitle = "仅刷新选中的群聊，不再遍历全部群；选择结果随当前设置一起保存",
         accent = accent,
         trailing = {
             CxChip(
@@ -781,11 +920,11 @@ private fun GroupScopeSection(
                 border = BorderStroke(1.dp, CxColors.Border)
             ) {
                 Text(
-                    text = "已选 chatId：${chatIds.joinToString("、")}",
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
+                    text = "已选群聊：${chatIds.map { groupDisplayName(it, namePrefs) }.joinToString("、")}",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
                     color = CxColors.TextSecondary,
-                    maxLines = 3,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                 )
@@ -807,9 +946,10 @@ private fun GroupScopeSection(
                 onError(null)
                 scope.launch {
                     try {
-                        val res = runCatching { withContext(Dispatchers.IO) { pickerClient.listGroups(uid) } }
+                        val res = runCatching { withContext(Dispatchers.IO) { accountPickerClient().listGroups(uid) } }
                         res.onSuccess { fetched ->
                             groups = fetched
+                            persistNamesFrom(fetched)
                             // 已选群聊可能来自已退出的群/旧账号，列表里不存在时既无法取消勾选又会虚增计数；
                             // 拉取成功后按当前群列表收敛一次选择，保证各处数量与实际勾选一致。
                             if (fetched.isNotEmpty()) {
@@ -838,6 +978,7 @@ private fun GroupScopeSection(
             groups = groups,
             loading = loading,
             selected = chatIds,
+            remarks = namePrefs.remarks,
             onToggle = { chatId ->
                 val next = if (chatId in chatIds) chatIds - chatId else chatIds + chatId
                 onChange(next)
@@ -853,7 +994,7 @@ internal fun CourseSettingsEditor(
     settings: CourseSignSettings,
     onChange: (CourseSignSettings) -> Unit,
     uid: String,
-    faceObjectId: String,
+    phone: String,
     savedLocs: List<SavedLocation>,
     onDeleteSavedLocation: (SavedLocation) -> Unit,
     fallbackCourse: CourseSignSettings?,
@@ -900,14 +1041,14 @@ internal fun CourseSettingsEditor(
                 SectionDivider()
                 SettingSwitchRow(
                     title = "位置签到",
-                    subtitle = "使用下方“位置签到地点”自动定位提交",
+                    subtitle = "使用下方“位置签到地点”自动提交",
                     checked = settings.autoLocation,
                     onCheckedChange = { onChange(settings.copy(autoLocation = it)) }
                 )
                 SectionDivider()
                 SettingSwitchRow(
                     title = "拍照签到",
-                    subtitle = "使用下方“拍照签到照片”自动提交；也可配合已注册人脸照片",
+                    subtitle = "使用下方“拍照签到照片”自动提交",
                     checked = settings.autoPhoto,
                     onCheckedChange = { onChange(settings.copy(autoPhoto = it)) }
                 )
@@ -954,9 +1095,9 @@ internal fun CourseSettingsEditor(
         PhotoSettingSection(
             title = "拍照签到照片",
             subtitle = if (isGlobalDefault) {
-                "课程拍照签到使用；可提前从相册选择并上传。未配置且没有已注册人脸照片时，拍照签到将需手动处理。"
+                "课程拍照签到使用；可从图库选图并上传。未配置时，拍照签到将需手动处理。"
             } else {
-                "课程拍照签到使用；可提前从相册选择并上传。未单独设置时回退默认课程照片，再回退已注册人脸照片。"
+                "课程拍照签到使用；可从图库选图并上传。未单独设置时回退默认课程照片。"
             },
             ownObjectId = settings.photoObjectId,
             ownLocalPath = settings.photoLocalPath,
@@ -964,9 +1105,9 @@ internal fun CourseSettingsEditor(
             fallbackLocalPath = fallbackCourse?.photoLocalPath.orEmpty(),
             fallbackLabel = "未单独设置，回退默认课程照片",
             ownLabel = if (isGlobalDefault) "默认课程照片（已就绪）" else "本时间段独立照片（仅本时间段使用）",
-            faceObjectId = faceObjectId,
             accent = accent,
             uid = uid,
+            phone = phone,
             photoPrefix = "course_photo",
             onChange = { objectId, localPath ->
                 onChange(settings.copy(photoObjectId = objectId, photoLocalPath = localPath))
@@ -997,8 +1138,8 @@ internal fun CourseSettingsEditor(
             courseFallbackLoc = Triple(effLocLat, effLocLng, effLocText),
             courseFallbackPhotoId = coursePhotoIdForSignOut,
             courseFallbackPhotoPath = coursePhotoPathForSignOut,
-            faceObjectId = faceObjectId,
             uid = uid,
+            phone = phone,
             savedLocs = savedLocs,
             onDeleteSavedLocation = onDeleteSavedLocation,
             isGlobalDefault = isGlobalDefault,
@@ -1052,14 +1193,15 @@ private fun SignOutWindowsSection(
                                 fontWeight = FontWeight.Medium,
                                 color = if (w.hasValidDate) CxColors.TextPrimary else SignColors.Warning
                             )
-                            Text(
+                            CxDotText(
                                 text = buildString {
                                     if (w.hasValidDate) append("仅在 ${w.date} 当天生效，不会每天重复")
                                     else append("缺少生效日期，请删除后重新添加")
                                     if (w.endMinute in 0 until w.startMinute) append(" · 结束早于开始，按跨午夜到次日处理")
                                 },
                                 fontSize = 11.sp,
-                                color = CxColors.TextTertiary
+                                color = CxColors.TextTertiary,
+                                chipFontSize = 10.sp
                             )
                         }
                         CxTextButton(
@@ -1094,88 +1236,96 @@ private fun SignOutWindowsSection(
                 )
             )
         }
-        AlertDialog(
-            onDismissRequest = { showAdd = false },
-            containerColor = CxColors.Surface,
-            titleContentColor = CxColors.TextPrimary,
-            textContentColor = CxColors.TextSecondary,
-            shape = RoundedCornerShape(20.dp),
-            title = { Text("添加签退时间段", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 460.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+        CxCompactDialog(
+            title = "添加签退时间段",
+            subtitle = "仅所选日期当天生效，不会每天重复",
+            icon = Icons.Filled.Schedule,
+            accent = SignColors.Accent,
+            onDismiss = { showAdd = false },
+            footer = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        "生效日期（仅该日期当天生效，不会每天重复）",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = CxColors.TextPrimary
+                    CxSecondaryButton(
+                        text = "取消",
+                        onClick = { showAdd = false },
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CxTextButton(
-                            text = "前一天",
-                            onClick = { selectedDate = selectedDate.minusDays(1) }
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = selectedDateText,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = CxColors.TextPrimary
-                            )
-                            Text(
-                                text = if (selectedDate == LocalDate.now()) "今天（当天生效）" else "仅 ${selectedDateText} 当天生效",
-                                fontSize = 10.sp,
-                                color = CxColors.TextTertiary
-                            )
-                        }
-                        CxTextButton(
-                            text = "后一天",
-                            onClick = { selectedDate = selectedDate.plusDays(1) }
-                        )
-                    }
-                    TimeRangeEditor(
-                        startMinute = startMinute,
-                        endMinute = endMinute,
-                        onChangeStart = { startMinute = it },
-                        onChangeEnd = { endMinute = it }
+                    CxPrimaryButton(
+                        text = "添加",
+                        enabled = startMinute != endMinute && conflict == null,
+                        onClick = {
+                            if (startMinute == endMinute || conflict != null) return@CxPrimaryButton
+                            onChange(windows + SignOutWindow(
+                                id = System.nanoTime().toString(),
+                                startMinute = startMinute,
+                                endMinute = endMinute,
+                                date = selectedDateText
+                            ))
+                            showAdd = false
+                        },
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
                     )
-                    if (startMinute == endMinute) {
-                        CxNotice(message = "签退时间段开始与结束时间不能相同", tone = SignColors.Warning)
-                    } else if (conflict != null) {
-                        CxNotice(
-                            message = "与已有效签退时间段 ${conflict.first.dateRangeText} 重叠，请调整时间或日期",
-                            tone = SignColors.Warning
-                        )
-                    }
                 }
-            },
-            confirmButton = {
-                CxPrimaryButton(
-                    text = "添加",
-                    onClick = {
-                        if (startMinute == endMinute || conflict != null) return@CxPrimaryButton
-                        onChange(windows + SignOutWindow(
-                            id = System.nanoTime().toString(),
-                            startMinute = startMinute,
-                            endMinute = endMinute,
-                            date = selectedDateText
-                        ))
-                        showAdd = false
-                    },
-                    minHeight = 40.dp
-                )
-            },
-            dismissButton = {
-                CxTextButton(text = "取消", onClick = { showAdd = false })
             }
-        )
+        ) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "生效日期（仅该日期当天生效，不会每天重复）",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = CxColors.TextPrimary
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CxTextButton(
+                        text = "前一天",
+                        onClick = { selectedDate = selectedDate.minusDays(1) }
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = selectedDateText,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CxColors.TextPrimary
+                        )
+                        Text(
+                            text = if (selectedDate == LocalDate.now()) "今天（当天生效）" else "仅 ${selectedDateText} 当天生效",
+                            fontSize = 10.sp,
+                            color = CxColors.TextTertiary
+                        )
+                    }
+                    CxTextButton(
+                        text = "后一天",
+                        onClick = { selectedDate = selectedDate.plusDays(1) }
+                    )
+                }
+                TimeRangeEditor(
+                    startMinute = startMinute,
+                    endMinute = endMinute,
+                    onChangeStart = { startMinute = it },
+                    onChangeEnd = { endMinute = it }
+                )
+                if (startMinute == endMinute) {
+                    CxNotice(message = "签退时间段开始与结束时间不能相同", tone = SignColors.Warning)
+                } else if (conflict != null) {
+                    CxNotice(
+                        message = "与已有效签退时间段 ${conflict.first.dateRangeText} 重叠，请调整时间或日期",
+                        tone = SignColors.Warning
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1186,8 +1336,8 @@ private fun SignOutPolicyEditor(
     courseFallbackLoc: Triple<String, String, String>,
     courseFallbackPhotoId: String,
     courseFallbackPhotoPath: String,
-    faceObjectId: String,
     uid: String,
+    phone: String,
     savedLocs: List<SavedLocation>,
     onDeleteSavedLocation: (SavedLocation) -> Unit,
     isGlobalDefault: Boolean,
@@ -1239,14 +1389,14 @@ private fun SignOutPolicyEditor(
                 SectionDivider()
                 SettingSwitchRow(
                     title = "位置签退",
-                    subtitle = "使用下方“签退位置签到地点”自动定位提交",
+                    subtitle = "使用下方“签退位置签到地点”自动提交",
                     checked = policy.autoLocation,
                     onCheckedChange = { onChange(policy.copy(autoLocation = it)) }
                 )
                 SectionDivider()
                 SettingSwitchRow(
                     title = "拍照签退",
-                    subtitle = "使用下方“签退拍照签到照片”自动提交；也可配合已注册人脸照片",
+                    subtitle = "使用下方“签退拍照签到照片”自动提交",
                     checked = policy.autoPhoto,
                     onCheckedChange = { onChange(policy.copy(autoPhoto = it)) }
                 )
@@ -1296,16 +1446,16 @@ private fun SignOutPolicyEditor(
         )
         PhotoSettingSection(
             title = "签退拍照签到照片",
-            subtitle = "签退拍照签到使用；可提前从相册选择并上传。未单独设置时回退课程签到照片，再回退已注册人脸照片。",
+            subtitle = "签退拍照签到使用；可从图库选图并上传。未单独设置时回退课程签到照片。",
             ownObjectId = policy.photoObjectId,
             ownLocalPath = policy.photoLocalPath,
             fallbackObjectId = courseFallbackPhotoId,
             fallbackLocalPath = courseFallbackPhotoPath,
             fallbackLabel = "未单独设置，回退课程签到照片",
             ownLabel = if (isGlobalDefault) "默认签退照片（已就绪）" else "本时间段签退独立照片（仅本时间段使用）",
-            faceObjectId = faceObjectId,
             accent = accent,
             uid = uid,
+            phone = phone,
             photoPrefix = "signout_photo",
             onChange = { objectId, localPath ->
                 onChange(policy.copy(photoObjectId = objectId, photoLocalPath = localPath))
@@ -1320,7 +1470,7 @@ internal fun GroupSettingsEditor(
     settings: GroupSignSettings,
     onChange: (GroupSignSettings) -> Unit,
     uid: String,
-    faceObjectId: String,
+    phone: String,
     savedLocs: List<SavedLocation>,
     onDeleteSavedLocation: (SavedLocation) -> Unit,
     fallbackGroup: GroupSignSettings?,
@@ -1373,14 +1523,14 @@ internal fun GroupSettingsEditor(
                 SectionDivider()
                 SettingSwitchRow(
                     title = "位置群签",
-                    subtitle = "使用下方“群位置签到地点”自动定位提交",
+                    subtitle = "使用下方“群位置签到地点”自动提交",
                     checked = settings.autoLocation,
                     onCheckedChange = { onChange(settings.copy(autoLocation = it)) }
                 )
                 SectionDivider()
                 SettingSwitchRow(
                     title = "拍照群签",
-                    subtitle = "使用下方“群聊拍照签到照片”自动提交；照片可提前从相册准备",
+                    subtitle = "使用下方“群聊拍照签到照片”自动提交；照片可提前从图库准备",
                     checked = settings.autoPhoto,
                     onCheckedChange = { onChange(settings.copy(autoPhoto = it)) }
                 )
@@ -1403,6 +1553,7 @@ internal fun GroupSettingsEditor(
         GroupScopeSection(
             chatIds = settings.chatIds,
             uid = uid,
+            phone = phone,
             accent = accent,
             onChange = { ids -> onChange(settings.copy(allGroups = false, chatIds = ids)) },
             onError = onError
@@ -1433,17 +1584,17 @@ internal fun GroupSettingsEditor(
         )
         PhotoSettingSection(
             title = "群聊拍照签到照片",
-            subtitle = "群聊拍照签到使用；可提前从相册选择并上传，群签弹窗与群活动卡片也会复用这张照片。" +
-                if (isGlobalDefault) "未配置且没有已注册人脸照片时，拍照群签将需手动处理。" else "未单独设置时回退默认群聊照片，再回退已注册人脸照片。",
+            subtitle = "群聊拍照签到使用；可从图库选图并上传，群签弹窗与群活动卡片也会复用这张照片。" +
+                if (isGlobalDefault) "未配置时，拍照群签将需手动处理。" else "未单独设置时回退默认群聊照片。",
             ownObjectId = settings.photoObjectId,
             ownLocalPath = settings.photoLocalPath,
             fallbackObjectId = fallbackGroup?.photoObjectId.orEmpty(),
             fallbackLocalPath = fallbackGroup?.photoLocalPath.orEmpty(),
             fallbackLabel = "未单独设置，回退默认群聊照片",
             ownLabel = if (isGlobalDefault) "默认群聊照片（已就绪）" else "本时间段独立照片（仅本时间段使用）",
-            faceObjectId = faceObjectId,
             accent = accent,
             uid = uid,
+            phone = phone,
             photoPrefix = "group_photo",
             onChange = { objectId, localPath ->
                 onChange(settings.copy(photoObjectId = objectId, photoLocalPath = localPath))
@@ -1497,7 +1648,14 @@ private fun SummaryKv(label: String, value: String, valueColor: Color = CxColors
     Row(verticalAlignment = Alignment.Top) {
         Text(label, fontSize = 11.sp, color = CxColors.TextTertiary, modifier = Modifier.width(84.dp))
         Spacer(Modifier.width(6.dp))
-        Text(value, fontSize = 12.sp, lineHeight = 17.sp, color = valueColor, modifier = Modifier.weight(1f))
+        CxDotText(
+            text = value,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = valueColor,
+            chipFontSize = 10.sp,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -1506,10 +1664,9 @@ private fun SummaryPhotoRow(
     label: String,
     objectId: String,
     localPath: String,
-    faceObjectId: String,
     fallbackName: String
 ) {
-    val available = objectId.isNotBlank() || faceObjectId.isNotBlank()
+    val available = objectId.isNotBlank()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, fontSize = 11.sp, color = CxColors.TextTertiary, modifier = Modifier.width(84.dp))
         Spacer(Modifier.width(6.dp))
@@ -1518,7 +1675,6 @@ private fun SummaryPhotoRow(
         Text(
             text = when {
                 objectId.isNotBlank() -> "$fallbackName（已就绪）"
-                faceObjectId.isNotBlank() -> "未选照片，回退已注册人脸照片"
                 else -> "未选照片（拍照签到将需手动处理）"
             },
             fontSize = 12.sp,
@@ -1529,7 +1685,7 @@ private fun SummaryPhotoRow(
 }
 
 @Composable
-private fun ReadOnlyCourseSummary(settings: CourseSignSettings, faceObjectId: String) {
+private fun ReadOnlyCourseSummary(settings: CourseSignSettings) {
     val policy = settings.signOutPolicy
     val soLocationText = if (policy.hasLocation) {
         locDisplay(policy.locLat, policy.locLng, policy.locText)
@@ -1553,7 +1709,7 @@ private fun ReadOnlyCourseSummary(settings: CourseSignSettings, faceObjectId: St
                 locDisplay(settings.locLat, settings.locLng, settings.locText),
                 if (settings.hasLocation) CxColors.TextPrimary else SignColors.Warning
             )
-            SummaryPhotoRow("拍照签到照片", settings.photoObjectId, settings.photoLocalPath, faceObjectId, "默认课程照片")
+            SummaryPhotoRow("拍照签到照片", settings.photoObjectId, settings.photoLocalPath, "默认课程照片")
             CxHairline()
             SummaryKv(
                 "签退时间段",
@@ -1563,7 +1719,7 @@ private fun ReadOnlyCourseSummary(settings: CourseSignSettings, faceObjectId: St
             SummaryKv("签退刷新间隔", "${formatInterval(policy.intervalSec)} + 随机 1~15 秒", SignColors.Accent)
             SummaryKv("签退处理方式", signOutMethodSummary(policy))
             SummaryKv("签退位置地点", soLocationText, if (soLocationOk) CxColors.TextPrimary else SignColors.Warning)
-            SummaryPhotoRow("签退拍照照片", soPhotoId, soPhotoPath, faceObjectId, "课程签退照片")
+            SummaryPhotoRow("签退拍照照片", soPhotoId, soPhotoPath, "课程签退照片")
         }
     }
 }
@@ -1571,8 +1727,7 @@ private fun ReadOnlyCourseSummary(settings: CourseSignSettings, faceObjectId: St
 @Composable
 private fun ReadOnlyGroupSummary(
     settings: GroupSignSettings,
-    courseFallbackLoc: Triple<String, String, String>,
-    faceObjectId: String
+    courseFallbackLoc: Triple<String, String, String>
 ) {
     val locText = when {
         settings.hasLocation -> locDisplay(settings.locLat, settings.locLng, settings.locText)
@@ -1596,7 +1751,7 @@ private fun ReadOnlyGroupSummary(
                 if (settings.chatIds.isNotEmpty()) CxColors.TextPrimary else SignColors.Warning
             )
             SummaryKv("群位置签到地点", locText, if (locOk) CxColors.TextPrimary else SignColors.Warning)
-            SummaryPhotoRow("群拍照签到照片", settings.photoObjectId, settings.photoLocalPath, faceObjectId, "默认群聊照片")
+            SummaryPhotoRow("群拍照签到照片", settings.photoObjectId, settings.photoLocalPath, "默认群聊照片")
         }
     }
 }
@@ -1610,6 +1765,8 @@ private fun EditorDialogShell(
     title: String,
     subtitle: String,
     onDismiss: () -> Unit,
+    icon: ImageVector? = null,
+    accent: Color = SignColors.Accent,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Dialog(
@@ -1618,56 +1775,28 @@ private fun EditorDialogShell(
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.96f)
-                .fillMaxHeight(0.92f),
+                .fillMaxWidth(0.94f)
+                .fillMaxHeight(0.90f),
             shape = RoundedCornerShape(24.dp),
             color = CxColors.Surface,
-            border = BorderStroke(1.dp, CxColors.BorderStrong.copy(alpha = 0.7f))
+            border = BorderStroke(1.dp, CxColors.BorderStrong.copy(alpha = 0.72f))
         ) {
             Column(Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 20.dp, end = 14.dp, top = 14.dp, bottom = 10.dp),
+                        .padding(start = 18.dp, end = 14.dp, top = 16.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = CxColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (subtitle.isNotBlank()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = subtitle,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
-                                color = CxColors.TextTertiary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    SignDialogHeader(
+                        title = title,
+                        subtitle = subtitle.ifBlank { null },
+                        accent = accent,
+                        icon = icon,
+                        modifier = Modifier.weight(1f)
+                    )
                     Spacer(Modifier.width(8.dp))
-                    Surface(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(10.dp),
-                        color = CxColors.SurfaceAlt,
-                        border = BorderStroke(1.dp, CxColors.Border)
-                    ) {
-                        Box(modifier = Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "关闭",
-                                tint = CxColors.TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
+                    CxDialogCloseButton(onClick = onDismiss)
                 }
                 CxHairline()
                 content()
@@ -1753,33 +1882,31 @@ private fun TimeRangeEditor(
     val hours = remember { (0..23).toList() }
     val minutes = remember { (0..59).toList() }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Surface(
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = CxColors.SurfaceAlt,
-            border = BorderStroke(1.dp, CxColors.Border)
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top
         ) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                TimeWheelRow(
-                    label = "开始时间",
-                    hour = startMinute / 60,
-                    minute = startMinute % 60,
-                    hours = hours,
-                    minutes = minutes,
-                    accent = SignColors.Accent,
-                    onChange = onChangeStart
-                )
-                CxHairline()
-                TimeWheelRow(
-                    label = "结束时间",
-                    hour = endMinute / 60,
-                    minute = endMinute % 60,
-                    hours = hours,
-                    minutes = minutes,
-                    accent = SignColors.Teal,
-                    onChange = onChangeEnd
-                )
-            }
+            TimeWheelPanel(
+                label = "开始时间",
+                hour = startMinute / 60,
+                minute = startMinute % 60,
+                hours = hours,
+                minutes = minutes,
+                accent = SignColors.Accent,
+                onChange = onChangeStart,
+                modifier = Modifier.weight(1f)
+            )
+            TimeWheelPanel(
+                label = "结束时间",
+                hour = endMinute / 60,
+                minute = endMinute % 60,
+                hours = hours,
+                minutes = minutes,
+                accent = SignColors.Teal,
+                onChange = onChangeEnd,
+                modifier = Modifier.weight(1f)
+            )
         }
         Text(
             text = when {
@@ -1797,34 +1924,61 @@ private fun TimeRangeEditor(
 }
 
 @Composable
-private fun TimeWheelRow(
+private fun TimeWheelPanel(
     label: String,
     hour: Int,
     minute: Int,
     hours: List<Int>,
     minutes: List<Int>,
     accent: Color,
-    onChange: (Int) -> Unit
+    onChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = accent)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = CxColors.SurfaceAlt,
+        border = BorderStroke(1.dp, CxColors.Border)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            WheelPicker(hours, hour) { h -> onChange(h * 60 + minute) }
             Text(
-                ":",
-                fontSize = 20.sp,
+                text = label,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = CxColors.TextSecondary,
-                modifier = Modifier.padding(horizontal = 8.dp)
+                color = accent
             )
-            WheelPicker(minutes, minute) { m -> onChange(hour * 60 + m) }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WheelPicker(hours, hour, itemHeight = 30.dp, wheelWidth = 44.dp) { h ->
+                    onChange(h * 60 + minute)
+                }
+                Text(
+                    ":",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CxColors.TextSecondary,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+                WheelPicker(minutes, minute, itemHeight = 30.dp, wheelWidth = 44.dp) { m ->
+                    onChange(hour * 60 + m)
+                }
+            }
         }
     }
 }
+
+private data class SlotSaveCheck(
+    val candidate: AutoSignSlot?,
+    val errorMessage: String?,
+    val errorTab: Int
+)
 
 @Composable
 internal fun SlotEditorDialog(
@@ -1853,37 +2007,27 @@ internal fun SlotEditorDialog(
     var confirmDelete by remember(editorKey) { mutableStateOf(false) }
 
     val title = if (existing == null) "添加时间段 · ${AutoSignSchedule.dayName(day)}" else "编辑时间段 · ${AutoSignSchedule.dayName(day)}"
-    val subtitle = "可独立设置课程/群聊签到，也可复用默认设置"
+    val subtitle = "可独立设置，也可复用默认设置"
     val scrollState = rememberScrollState()
     LaunchedEffect(tab) { scrollState.scrollTo(0) }
 
-    fun save() {
+    fun evaluateDraft(): SlotSaveCheck {
         if (startMinute == endMinute) {
-            error = "开始时间和结束时间不能相同"
-            tab = 0
-            return
+            return SlotSaveCheck(null, "开始时间和结束时间不能相同", 0)
         }
         var finalCourse: CourseSignSettings? = null
         var finalGroup: GroupSignSettings? = null
         if (courseCustom) {
             val (validated, err) = courseDraft.validated()
             if (validated == null) {
-                if (courseEnabled) {
-                    error = err
-                    tab = 1
-                    return
-                }
+                if (courseEnabled) return SlotSaveCheck(null, err, 1)
                 finalCourse = courseDraft.normalized()
             } else finalCourse = validated
         }
         if (groupCustom) {
             val (validated, err) = groupDraft.validated()
             if (validated == null) {
-                if (groupEnabled) {
-                    error = err
-                    tab = 2
-                    return
-                }
+                if (groupEnabled) return SlotSaveCheck(null, err, 2)
                 finalGroup = groupDraft.normalized()
             } else finalGroup = validated
         }
@@ -1895,9 +2039,8 @@ internal fun SlotEditorDialog(
             }
             val (_, soErr) = effectivePolicy.normalized().validated()
             if (soErr != null) {
-                error = if (courseCustom) soErr else "默认课程设置的$soErr，请先在「默认设置」中修正签退策略，或切换为「本时间段单独设置」"
-                tab = 1
-                return
+                val msg = if (courseCustom) soErr else "默认课程设置的$soErr，请先在「默认设置」中修正签退策略，或切换为「本时间段单独设置」"
+                return SlotSaveCheck(null, msg, 1)
             }
         }
         val base = existing ?: AutoSignSlot(day = day, startMinute = startMinute, endMinute = endMinute)
@@ -1913,18 +2056,33 @@ internal fun SlotEditorDialog(
         )
         val conflict = AutoSignSchedule.overlapConflict(config, candidate, excludeId = existing?.id)
         if (conflict != null) {
-            error = AutoSignSchedule.overlapMessage(conflict)
-            tab = 0
+            return SlotSaveCheck(null, "时间段重叠：${AutoSignSchedule.overlapMessage(conflict)}", 0)
+        }
+        return SlotSaveCheck(candidate, null, 0)
+    }
+
+    val draftCheck = evaluateDraft()
+    LaunchedEffect(draftCheck.candidate != null) {
+        if (draftCheck.candidate != null) error = null
+    }
+
+    fun save() {
+        val check = evaluateDraft()
+        if (check.candidate == null) {
+            error = check.errorMessage
+            tab = check.errorTab
             return
         }
         error = null
-        onSave(candidate)
+        onSave(check.candidate)
     }
 
     EditorDialogShell(
         title = title,
         subtitle = subtitle,
-        onDismiss = onDismiss
+        onDismiss = onDismiss,
+        icon = Icons.Filled.Schedule,
+        accent = SignColors.Accent
     ) {
         Spacer(Modifier.height(12.dp))
         AutoEditorTabs(
@@ -2026,20 +2184,20 @@ internal fun SlotEditorDialog(
                         photoPath = coursePhotoPathPreview,
                         photoLabel = when {
                             coursePhotoIdPreview.isNotBlank() -> if (courseCustom && courseDraft.hasPhoto) "本时段独立照片" else "默认课程照片"
-                            accountState.faceObjectId.isNotBlank() -> "已注册人脸照片"
                             else -> "未选照片"
                         },
-                        photoReady = coursePhotoIdPreview.isNotBlank() || accountState.faceObjectId.isNotBlank(),
+                        photoReady = coursePhotoIdPreview.isNotBlank(),
                         extra = if (courseEnabled) null else "课程签到未开启"
                     )
                     val courseSignOutPreview = if (courseCustom) courseDraft.signOutPolicy else config.defaultCourse.signOutPolicy
-                    Text(
+                    CxDotText(
                         text = "课程签退策略：" + signOutWindowsSummary(courseSignOutPreview) +
                             " · 每 ${formatInterval(courseSignOutPreview.intervalSec)} · " +
                             signOutMethodSummary(courseSignOutPreview),
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
-                        color = CxColors.TextSecondary
+                        color = CxColors.TextSecondary,
+                        chipFontSize = 10.sp
                     )
                     SlotOverviewBlock(
                         prefix = "群聊",
@@ -2050,10 +2208,9 @@ internal fun SlotEditorDialog(
                         photoPath = groupPhotoPathPreview,
                         photoLabel = when {
                             groupPhotoIdPreview.isNotBlank() -> if (groupCustom && groupDraft.hasPhoto) "本时段独立照片" else "默认群聊照片"
-                            accountState.faceObjectId.isNotBlank() -> "已注册人脸照片"
                             else -> "未选照片"
                         },
-                        photoReady = groupPhotoIdPreview.isNotBlank() || accountState.faceObjectId.isNotBlank(),
+                        photoReady = groupPhotoIdPreview.isNotBlank(),
                         extra = if (groupEnabled) {
                             if (groupIdsPreview.isEmpty()) "尚未选择目标群聊" else "已选 ${groupIdsPreview.size} 个群"
                         } else "群聊签到未开启"
@@ -2088,7 +2245,7 @@ internal fun SlotEditorDialog(
                             settings = courseDraft,
                             onChange = { courseDraft = it },
                             uid = accountState.uid,
-                            faceObjectId = accountState.faceObjectId,
+                            phone = accountState.phone,
                             savedLocs = savedLocs,
                             onDeleteSavedLocation = onDeleteSavedLocation,
                             fallbackCourse = config.defaultCourse,
@@ -2096,7 +2253,7 @@ internal fun SlotEditorDialog(
                         )
                     } else {
                         SettingSectionTitle("默认课程设置（只读）", SignColors.Accent)
-                        ReadOnlyCourseSummary(config.defaultCourse, accountState.faceObjectId)
+                        ReadOnlyCourseSummary(config.defaultCourse)
                         Text(
                             "如需修改这些内容，请点击右上角「默认设置」，或切换为「本时间段单独设置」。",
                             fontSize = 11.sp,
@@ -2133,7 +2290,7 @@ internal fun SlotEditorDialog(
                             settings = groupDraft,
                             onChange = { groupDraft = it },
                             uid = accountState.uid,
-                            faceObjectId = accountState.faceObjectId,
+                            phone = accountState.phone,
                             savedLocs = savedLocs,
                             onDeleteSavedLocation = onDeleteSavedLocation,
                             fallbackGroup = config.defaultGroup,
@@ -2148,7 +2305,7 @@ internal fun SlotEditorDialog(
                             Triple(config.defaultCourse.locLat, config.defaultCourse.locLng, config.defaultCourse.locText)
                         }
                         SettingSectionTitle("默认群聊设置（只读）", SignColors.Teal)
-                        ReadOnlyGroupSummary(config.defaultGroup, courseFb, accountState.faceObjectId)
+                        ReadOnlyGroupSummary(config.defaultGroup, courseFb)
                         Text(
                             "如需修改这些内容，请点击右上角「默认设置」，或切换为「本时间段单独设置」。",
                             fontSize = 11.sp,
@@ -2160,6 +2317,10 @@ internal fun SlotEditorDialog(
             }
             editorError?.let { CxNotice(message = it, tone = SignColors.Danger) }
             error?.let { CxNotice(message = it, tone = SignColors.Danger) }
+            val blocked = draftCheck.errorMessage
+            if (blocked != null && !(tab == 0 && blocked.startsWith("时间段重叠："))) {
+                CxNotice(message = "暂不能保存：$blocked", tone = SignColors.Warning)
+            }
         }
         CxHairline()
         Surface(color = CxColors.SurfaceAlt) {
@@ -2173,40 +2334,53 @@ internal fun SlotEditorDialog(
                     CxTextButton(text = "删除时间段", onClick = { confirmDelete = true }, color = SignColors.Danger)
                 }
                 Spacer(Modifier.weight(1f))
-                CxSecondaryButton(text = "取消", onClick = onDismiss, minHeight = 42.dp)
+                CxSecondaryButton(text = "取消", onClick = onDismiss, minHeight = 44.dp)
                 Spacer(Modifier.width(8.dp))
-                CxPrimaryButton(text = "保存时间段", onClick = { save() }, minHeight = 42.dp)
+                CxPrimaryButton(
+                    text = "保存时间段",
+                    onClick = { save() },
+                    enabled = draftCheck.candidate != null,
+                    minHeight = 44.dp
+                )
             }
         }
     }
 
     if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            containerColor = CxColors.Surface,
-            titleContentColor = CxColors.TextPrimary,
-            textContentColor = CxColors.TextSecondary,
-            shape = RoundedCornerShape(20.dp),
-            title = { Text("删除这个时间段？", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "将删除 ${AutoSignSchedule.dayName(day)} ${AutoSignSchedule.formatMinute(startMinute)} - ${AutoSignSchedule.formatMinute(endMinute)} 的时间段及其独立设置，删除后不可恢复。",
-                    fontSize = 13.sp
-                )
-            },
-            confirmButton = {
-                CxPrimaryButton(
-                    text = "删除",
-                    onClick = { confirmDelete = false; onDelete() },
-                    minHeight = 40.dp,
-                    containerColor = SignColors.Danger,
-                    contentColor = Color(0xFF2A0808)
-                )
-            },
-            dismissButton = {
-                CxTextButton(text = "取消", onClick = { confirmDelete = false })
+        CxCompactDialog(
+            title = "删除这个时间段？",
+            subtitle = "删除后不可恢复",
+            accent = SignColors.Danger,
+            onDismiss = { confirmDelete = false },
+            footer = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CxSecondaryButton(
+                        text = "取消",
+                        onClick = { confirmDelete = false },
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
+                    )
+                    CxPrimaryButton(
+                        text = "删除",
+                        onClick = { confirmDelete = false; onDelete() },
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp,
+                        containerColor = SignColors.Danger,
+                        contentColor = Color(0xFF240808)
+                    )
+                }
             }
-        )
+        ) {
+            Text(
+                "将删除 ${AutoSignSchedule.dayName(day)} ${AutoSignSchedule.formatMinute(startMinute)} - ${AutoSignSchedule.formatMinute(endMinute)} 的时间段及其独立设置，删除后不可恢复。",
+                fontSize = 13.sp,
+                lineHeight = 20.sp,
+                color = CxColors.TextSecondary
+            )
+        }
     }
 }
 
@@ -2230,6 +2404,16 @@ internal fun GlobalDefaultsDialog(
     var editorError by remember { mutableStateOf<String?>(null) }
     val scrollState = rememberScrollState()
     LaunchedEffect(tab) { scrollState.scrollTo(0) }
+
+    val courseCheck = courseDraft.validated()
+    val groupCheck = groupDraft.validated()
+    val groupEmptyAllowed = groupCheck.second == "请至少选择一个目标群聊"
+    val canSaveDefaults = courseCheck.first != null && (groupCheck.first != null || groupEmptyAllowed)
+    val defaultsBlockReason = when {
+        courseCheck.first == null -> courseCheck.second
+        groupCheck.first == null && !groupEmptyAllowed -> groupCheck.second
+        else -> null
+    }
 
     fun save() {
         val (course, courseErr) = courseDraft.validated()
@@ -2257,8 +2441,10 @@ internal fun GlobalDefaultsDialog(
 
     EditorDialogShell(
         title = "默认设置",
-        subtitle = "仅用于自动页时间段，手动签到不生效",
-        onDismiss = onDismiss
+        subtitle = "仅作用于自动页的时间段",
+        onDismiss = onDismiss,
+        icon = Icons.Filled.Tune,
+        accent = SignColors.Accent
     ) {
         Spacer(Modifier.height(12.dp))
         Surface(
@@ -2319,7 +2505,7 @@ internal fun GlobalDefaultsDialog(
                     settings = courseDraft,
                     onChange = { courseDraft = it },
                     uid = accountState.uid,
-                    faceObjectId = accountState.faceObjectId,
+                    phone = accountState.phone,
                     savedLocs = savedLocs,
                     onDeleteSavedLocation = onDeleteSavedLocation,
                     fallbackCourse = null,
@@ -2331,7 +2517,7 @@ internal fun GlobalDefaultsDialog(
                     settings = groupDraft,
                     onChange = { groupDraft = it },
                     uid = accountState.uid,
-                    faceObjectId = accountState.faceObjectId,
+                    phone = accountState.phone,
                     savedLocs = savedLocs,
                     onDeleteSavedLocation = onDeleteSavedLocation,
                     fallbackGroup = null,
@@ -2342,6 +2528,9 @@ internal fun GlobalDefaultsDialog(
             }
             editorError?.let { CxNotice(message = it, tone = SignColors.Danger) }
             error?.let { CxNotice(message = it, tone = SignColors.Danger) }
+            if (!canSaveDefaults && defaultsBlockReason != null) {
+                CxNotice(message = "暂不能保存：$defaultsBlockReason", tone = SignColors.Warning)
+            }
         }
         CxHairline()
         Surface(color = CxColors.SurfaceAlt) {
@@ -2352,9 +2541,14 @@ internal fun GlobalDefaultsDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Spacer(Modifier.weight(1f))
-                CxSecondaryButton(text = "取消", onClick = onDismiss, minHeight = 42.dp)
+                CxSecondaryButton(text = "取消", onClick = onDismiss, minHeight = 44.dp)
                 Spacer(Modifier.width(8.dp))
-                CxPrimaryButton(text = "保存默认", onClick = { save() }, minHeight = 42.dp)
+                CxPrimaryButton(
+                    text = "保存默认",
+                    onClick = { save() },
+                    enabled = canSaveDefaults,
+                    minHeight = 44.dp
+                )
             }
         }
     }
@@ -2368,9 +2562,10 @@ internal fun GlobalDefaultsDialog(
 private fun WheelPicker(
     values: List<Int>,
     selected: Int,
+    itemHeight: Dp = 34.dp,
+    wheelWidth: Dp = 52.dp,
     onSelectedChange: (Int) -> Unit
 ) {
-    val itemHeight = 34.dp
     val itemHeightPx = with(LocalDensity.current) { itemHeight.toPx() }
     val initialIndex = values.indexOf(selected).coerceAtLeast(0)
     val state = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
@@ -2400,7 +2595,7 @@ private fun WheelPicker(
     Box(
         modifier = Modifier
             .height(itemHeight * 5)
-            .width(52.dp)
+            .width(wheelWidth)
             .nestedScroll(wheelScrollGuard),
         contentAlignment = Alignment.Center
     ) {
@@ -2449,50 +2644,67 @@ private fun GroupPickerDialog(
     groups: List<GroupBrief>,
     loading: Boolean,
     selected: List<String>,
+    remarks: Map<String, String> = emptyMap(),
     onToggle: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CxColors.Surface,
-        titleContentColor = CxColors.TextPrimary,
-        textContentColor = CxColors.TextSecondary,
-        shape = RoundedCornerShape(20.dp),
-        title = { Text("选择监控的群聊", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
-        text = {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
-                val visibleSelectedCount = groups.count { g -> g.chatId in selected }
-                Text("已选 ${visibleSelectedCount} 个群；只监控这里勾选的群聊。", fontSize = 12.sp)
-                Spacer(Modifier.height(8.dp))
-                if (loading) {
-                    CxLoadingRow("正在拉取群列表...")
-                } else if (groups.isEmpty()) {
-                    CxNotice(message = "没有拉到群聊列表，请检查网络或登录状态", tone = SignColors.Warning)
-                } else {
-                    groups.forEach { g ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(g.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = CxColors.TextPrimary)
-                                Text("chatId ${g.chatId}", fontSize = 11.sp, color = CxColors.TextTertiary)
-                            }
-                            Switch(checked = g.chatId in selected, onCheckedChange = { onToggle(g.chatId) })
+    CxCompactDialog(
+        title = "选择监控的群聊",
+        subtitle = "只监控这里勾选的群聊",
+        icon = Icons.Filled.Groups,
+        accent = SignColors.Teal,
+        onDismiss = onDismiss,
+        footer = {
+            CxPrimaryButton(
+                text = "完成",
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = 44.dp
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .heightIn(max = 400.dp)
+                .verticalScroll(rememberScrollState())
+        ) {
+            val visibleSelectedCount = groups.count { g -> g.chatId in selected }
+            Text(
+                "已选 $visibleSelectedCount 个群；只监控这里勾选的群聊。",
+                fontSize = 12.sp,
+                color = CxColors.TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+            if (loading) {
+                CxLoadingRow("正在拉取群列表...")
+            } else if (groups.isEmpty()) {
+                CxNotice(message = "没有拉到群聊列表，请检查网络或登录状态", tone = SignColors.Warning)
+            } else {
+                groups.forEach { g ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(g.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = CxColors.TextPrimary)
+                            val remark = remarks[g.chatId]?.trim().orEmpty()
+                            Text(
+                                text = when {
+                                    remark.isNotEmpty() -> "备注：$remark"
+                                    g.memberCount > 0 -> "${g.memberCount} 人群聊"
+                                    else -> "点击右侧开关选择该群聊"
+                                },
+                                fontSize = 11.sp,
+                                color = CxColors.TextTertiary
+                            )
                         }
-                        CxHairline()
+                        Switch(checked = g.chatId in selected, onCheckedChange = { onToggle(g.chatId) })
                     }
+                    CxHairline()
                 }
             }
-        },
-        confirmButton = {
-            CxPrimaryButton(text = "完成", onClick = onDismiss, minHeight = 40.dp)
         }
-    )
+    }
 }

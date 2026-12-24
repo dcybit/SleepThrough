@@ -949,7 +949,7 @@ private fun BaiduMapPickerContent(
                                 .padding(start = 14.dp, end = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
+                            CxDotText(
                                 text = when {
                                     searching -> "正在搜索「${keyword.trim()}」…"
                                     results.isNotEmpty() -> "已找到 ${results.size} 个地点"
@@ -958,6 +958,7 @@ private fun BaiduMapPickerContent(
                                 },
                                 fontSize = 11.sp,
                                 color = CxColors.TextTertiary,
+                                chipFontSize = 10.sp,
                                 modifier = Modifier.weight(1f)
                             )
                             CxTextButton(
@@ -1253,10 +1254,11 @@ private fun PickerSearchField(
 
 @Composable
 private fun OverlaySectionLabel(text: String) {
-    Text(
+    CxDotText(
         text = text,
         fontSize = 11.sp,
         color = CxColors.TextTertiary,
+        chipFontSize = 10.sp,
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 2.dp)
@@ -1292,12 +1294,12 @@ private fun SuggestionRow(item: BaiduSuggestion, onClick: () -> Unit) {
                 .distinct()
                 .joinToString(" · ")
             if (sub.isNotBlank()) {
-                Text(
+                CxDotText(
                     text = sub,
                     fontSize = 11.sp,
                     color = CxColors.TextTertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    chipFontSize = 10.sp,
+                    chipMaxLines = 1
                 )
             }
         }

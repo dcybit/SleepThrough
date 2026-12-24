@@ -9,7 +9,9 @@ data class LoginResult(
     val uid: Long?,
     val realname: String?,
     val schoolid: String?,
-    val errorMsg: String? = null
+    val errorMsg: String? = null,
+    /** R2/R5：登录失败时由统一风控分类器给出的风控信号（无则 null）。 */
+    val riskSignal: SignResult? = null
 )
 
 data class Course(
@@ -96,6 +98,16 @@ data class ActivityDetail(
     val signOutPublished: Boolean get() = (signOutId ?: 0L) > 0L
 }
 
+/**
+ * 内部签到记录类型码：拍照签到其实是“普通签到 + ifPhoto=1”，
+ * 记录/展示时单独记为 6，与无需照片的普通签到（otherId=0）区分。
+ */
+const val SIGN_TYPE_PHOTO = 6
+
+/** 记录与展示用的签到类型码：拍照签到返回 [SIGN_TYPE_PHOTO]，其他类型保持服务端 otherId。 */
+val ActivityDetail.signTypeCode: Int
+    get() = if (ifPhoto == 1) SIGN_TYPE_PHOTO else otherId
+
 /** 解析二维码内容：支持 SIGNIN:aid=..&Code=..&enc=..、widget/sign/e?id=..&c=..&enc=.. 链接以及纯 enc。 */
 object QrCodePayload {
     data class Parsed(
@@ -130,8 +142,8 @@ object QrCodePayload {
 }
 
 /**
- * 人脸校验失败确认协议：新版 stuSignajax 在启用人脸识别但未通过时返回 `faceFail_<code>`，
- * 原样重建表单并追加 `faceFailCode`、`faceFailConfirmed=1` 可确认跳过本次人脸校验。
+ * 人脸校验失败确认协议：新版 stuSignajax 在人脸 1:1 比对通过、但活体/采集校验未通过时返回 `faceFail_<code>`，
+ * 原样重建表单并追加 `faceFailCode`、`faceFailConfirmed=1` 可确认本次人脸校验结果后重试。
  */
 object FaceSignProtocol {
     private val FACE_FAIL = Regex("""^faceFail_(\d+)$""")
@@ -331,6 +343,8 @@ enum class SignResult(val display: String) {
     NEED_FACE("需要人脸识别"),
     AUTH_FAILED("登录失效"),
     LIMITING("账号被限制访问"),
+    FREQUENCY_LIMIT("操作频繁，已触发平台限流"),
+    VERSION_GATE("访问异常：客户端版本需更新"),
     NETWORK_ERROR("网络错误"),
     UNCONFIRMED("提交成功但签到状态未确认"),
     UNKNOWN("未知错误");
@@ -338,6 +352,7 @@ enum class SignResult(val display: String) {
     companion object {
         fun fromRaw(raw: String): SignResult {
             val text = raw.trim().replace(Regex("<[^>]+>"), "").trim()
+            val classified = RiskSignalClassifier.classify(text)
             return when {
                 text.equals("success", ignoreCase = true) ||
                     text.contains("签到成功") || text.contains("签退成功") -> SUCCESS
@@ -356,7 +371,8 @@ enum class SignResult(val display: String) {
                 text.contains("验证失败") || text.contains("数字错误") || text.contains("手势不正确") ||
                     text.contains("签到码错误") || text.contains("签到码不正确") -> CODE_INVALID
                 text.contains("签到环境异常") -> ENVIRONMENT_ERROR
-                text.contains("限制") -> LIMITING
+                // R2：统一风控分类器（版本门 / 限流 / 高频 / 安全验证 / 登录失效），避免"限制"这类过宽关键词误判
+                classified != null -> classified
                 text.startsWith("validate") -> NEED_VALIDATE
                 text.startsWith("errorLocation") -> LOCATION_OUT_OF_RANGE
                 text.contains("不在可签到范围内") || text.contains("超出签到范围") ||

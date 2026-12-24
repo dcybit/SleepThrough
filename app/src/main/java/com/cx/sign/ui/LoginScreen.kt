@@ -1,7 +1,9 @@
 package com.cx.sign.ui
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,6 +34,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -51,12 +56,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cx.sign.CxApp
 import com.cx.sign.data.AccountManager
+import com.cx.sign.data.AccountRoles
 import com.cx.sign.data.AccountState
 import com.cx.sign.data.SavedAccount
 import com.cx.sign.network.CxClient
 import com.cx.sign.network.CxHttpClient
+import com.cx.sign.network.SignResult
+import com.cx.sign.service.RefreshService
 import com.cx.sign.ui.theme.CxColors
 import com.cx.sign.ui.theme.SignColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -66,6 +75,7 @@ fun LoginScreen(
     onDone: () -> Unit = {}
 ) {
     val settings = CxApp.instance.settings
+    val context = LocalContext.current
     val accounts by settings.accounts.collectAsState(initial = emptyList())
     val state by settings.state.collectAsState(initial = AccountState())
 
@@ -77,14 +87,39 @@ fun LoginScreen(
     var switchingPhone by remember { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<SavedAccount?>(null) }
     var deleting by remember { mutableStateOf(false) }
+    // 主/副账号类型：首个账号强制主账号，后续新增账号由用户在登录页选择（默认副账号）
+    var roleChoice by remember { mutableStateOf(AccountRoles.SECONDARY) }
+    // R5：登录失败触发风控信号后的本地冷却（避免连续撞库/高频重试加重风控）
+    var cooldownUntil by remember { mutableStateOf(0L) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(cooldownUntil) {
+        while (cooldownUntil > System.currentTimeMillis()) {
+            nowMs = System.currentTimeMillis()
+            delay(500)
+        }
+        nowMs = System.currentTimeMillis()
+    }
 
     val scope = rememberCoroutineScope()
     val client = remember { CxClient() }
+    val firstAccount = accounts.isEmpty()
+    val existingForPhone = accounts.firstOrNull { it.phone == phone.trim() }
+    val effectiveRole = when {
+        firstAccount -> AccountRoles.MAIN
+        existingForPhone != null -> existingForPhone.role
+        else -> AccountRoles.normalize(roleChoice)
+    }
+    val cooldownRemainSec = ((cooldownUntil - nowMs + 999) / 1000).coerceAtLeast(0)
 
     BackHandler(enabled = canGoBack && !loading) { onBack() }
 
     fun submitLogin() {
         if (loading || phone.isBlank() || password.isBlank()) return
+        if (cooldownRemainSec > 0) {
+            error = "登录已进入冷却，请 ${cooldownRemainSec} 秒后再试"
+            return
+        }
         error = null
         loading = true
         scope.launch {
@@ -94,21 +129,32 @@ fun LoginScreen(
                 val res = client.login(phone.trim(), password)
                 if (!res.result) {
                     AccountManager.cancelLogin(prev)
-                    error = res.errorMsg ?: "登录失败，请检查手机号或密码"
+                    val signal = res.riskSignal
+                    val base = res.errorMsg ?: "登录失败，请检查手机号或密码"
+                    val waitSec = when (signal) {
+                        SignResult.FREQUENCY_LIMIT -> 60
+                        SignResult.LIMITING, SignResult.VERSION_GATE -> 120
+                        else -> 0
+                    }
+                    if (waitSec > 0) {
+                        cooldownUntil = System.currentTimeMillis() + waitSec * 1000L
+                        error = "${signal?.display ?: "登录受限"}：$base（已冷却 $waitSec 秒，请稍后再试）"
+                    } else {
+                        error = base
+                    }
                     return@launch
                 }
                 var realname = res.realname.orEmpty()
                 var schoolId = res.schoolid.orEmpty()
-                // 如果登录没返回 schoolid，访问 i.chaoxing.com/base 抓
+                // R5：登录未返回 schoolid 时只请求一次 i.chaoxing.com/base，同时解析学校名与 fid
                 if (schoolId.isBlank()) {
-                    runCatching {
-                        client.parseSchoolName()
-                        schoolId = client.fetchSchoolIdFromBase()
-                    }
+                    val info = runCatching { client.fetchSchoolInfo() }.getOrDefault("" to "")
+                    schoolId = info.second
                 }
                 settings.saveLogin(
                     phone.trim(), password, realname,
-                    res.uid?.toString().orEmpty(), schoolId
+                    res.uid?.toString().orEmpty(), schoolId,
+                    role = effectiveRole
                 )
                 onDone()
             } catch (e: Exception) {
@@ -198,8 +244,8 @@ fun LoginScreen(
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CxChip(text = "多账号", color = SignColors.Accent)
-                CxChip(text = "免登录切换", color = SignColors.Success)
-                CxChip(text = "Cookie 本地保存", color = SignColors.Cyan)
+                CxChip(text = "主 / 副账号", color = SignColors.Success)
+                CxChip(text = "Cookie 本地加密", color = SignColors.Cyan)
             }
 
             if (accounts.isNotEmpty()) {
@@ -224,6 +270,20 @@ fun LoginScreen(
                             },
                             onDelete = {
                                 if (!loading && switchingPhone == null) pendingDelete = acc
+                            },
+                            onToggleRole = {
+                                if (loading || switchingPhone != null) return@SavedAccountRow
+                                val newRole = if (acc.isSecondary) AccountRoles.MAIN else AccountRoles.SECONDARY
+                                scope.launch {
+                                    settings.setAccountRole(acc.phone, newRole)
+                                    RefreshService.syncWithEnabled(context)
+                                    val msg = if (newRole == AccountRoles.SECONDARY) {
+                                        "${acc.displayName} 已改为副账号：仅支持手动签到，自动化已关闭"
+                                    } else {
+                                        "${acc.displayName} 已改为主账号：使用真机设备标识，可开启自动化"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
                             }
                         )
                     }
@@ -264,9 +324,59 @@ fun LoginScreen(
                 }
             )
 
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "账号类型",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = CxColors.TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
+            when {
+                firstAccount -> {
+                    CxNotice(
+                        message = "首个登录的账号默认为主账号：使用与当前手机一致的真机设备标识，可开启自动化多账号签到。",
+                        tone = SignColors.Accent
+                    )
+                }
+                existingForPhone != null -> {
+                    CxNotice(
+                        message = "该手机号已保存为${existingForPhone.roleLabel}，登录后将保持原类型；" +
+                            "如需修改可点击上方账号的类型标签切换。",
+                        tone = SignColors.Accent
+                    )
+                }
+                else -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RoleOption(
+                            title = "主账号",
+                            desc = "与真实手机一致的真机设备标识；可开启自动签到与多账号自动化",
+                            selected = roleChoice == AccountRoles.MAIN,
+                            onClick = { if (!loading) roleChoice = AccountRoles.MAIN },
+                            modifier = Modifier.weight(1f)
+                        )
+                        RoleOption(
+                            title = "副账号",
+                            desc = "独立派生的虚拟设备标识；仅支持手动签到，不能开启自动化",
+                            selected = roleChoice == AccountRoles.SECONDARY,
+                            onClick = { if (!loading) roleChoice = AccountRoles.SECONDARY },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
             error?.let { msg ->
                 Spacer(Modifier.height(12.dp))
                 CxNotice(message = msg, prominent = true, tone = SignColors.Danger)
+            }
+
+            if (cooldownRemainSec > 0) {
+                Spacer(Modifier.height(10.dp))
+                CxNotice(
+                    message = "登录冷却中：请 ${cooldownRemainSec} 秒后再试（平台风控期间频繁重试会加重限制）。",
+                    tone = SignColors.Warning
+                )
             }
 
             Spacer(Modifier.height(18.dp))
@@ -274,13 +384,13 @@ fun LoginScreen(
                 text = if (loading) "登录中..." else if (canGoBack) "登录并保存" else "登录",
                 onClick = { submitLogin() },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = phone.isNotBlank() && password.isNotBlank(),
+                enabled = phone.isNotBlank() && password.isNotBlank() && cooldownRemainSec <= 0,
                 loading = loading,
                 minHeight = 50.dp
             )
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "账号与 Cookie 仅保存在本机，可保存多个账号在左上角快速切换",
+                text = "账号与 Cookie 经本机 Keystore 加密后仅保存在本机，可保存多个账号在左上角快速切换",
                 modifier = Modifier.fillMaxWidth(),
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
@@ -292,44 +402,88 @@ fun LoginScreen(
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { if (!deleting) pendingDelete = null },
-            containerColor = CxColors.Surface,
-            titleContentColor = CxColors.TextPrimary,
-            textContentColor = CxColors.TextSecondary,
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
-            title = { Text("删除保存的账号？", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
-            text = {
-                Text(
-                    "将移除 ${target.displayName}（${maskPhone(target.phone)}）的本地账号信息与登录状态。",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            confirmButton = {
-                CxPrimaryButton(
-                    text = if (deleting) "删除中..." else "删除",
-                    onClick = {
-                        deleting = true
-                        scope.launch {
-                            AccountManager.delete(target.phone)
-                            deleting = false
-                            pendingDelete = null
-                        }
-                    },
-                    loading = deleting,
-                    minHeight = 40.dp
-                )
-            },
-            dismissButton = {
-                CxSecondaryButton(
-                    text = "取消",
-                    onClick = { if (!deleting) pendingDelete = null },
-                    enabled = !deleting,
-                    minHeight = 40.dp
-                )
+        CxCompactDialog(
+            title = "删除保存的账号？",
+            subtitle = "仅移除本机保存的账号信息",
+            accent = SignColors.Danger,
+            dismissEnabled = !deleting,
+            onDismiss = { pendingDelete = null },
+            footer = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CxSecondaryButton(
+                        text = "取消",
+                        onClick = { pendingDelete = null },
+                        enabled = !deleting,
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
+                    )
+                    CxPrimaryButton(
+                        text = if (deleting) "删除中..." else "删除",
+                        onClick = {
+                            deleting = true
+                            scope.launch {
+                                AccountManager.delete(target.phone)
+                                RefreshService.syncWithEnabled(context)
+                                deleting = false
+                                pendingDelete = null
+                            }
+                        },
+                        loading = deleting,
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp,
+                        containerColor = SignColors.Danger,
+                        contentColor = Color(0xFF240808)
+                    )
+                }
             }
-        )
+        ) {
+            Text(
+                "将移除 ${target.displayName}（${maskPhone(target.phone)}）的本地账号信息与登录状态。",
+                fontSize = 13.sp,
+                lineHeight = 20.sp,
+                color = CxColors.TextSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoleOption(
+    title: String,
+    desc: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    CxCard(
+        modifier = modifier,
+        onClick = onClick,
+        padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        background = if (selected) CxColors.SurfaceAlt else CxColors.Surface,
+        borderColor = if (selected) SignColors.Accent else CxColors.Border
+    ) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CxColors.TextPrimary
+                )
+                Spacer(Modifier.weight(1f))
+                if (selected) CxChip(text = "已选择", color = SignColors.Accent)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = desc,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = CxColors.TextSecondary
+            )
+        }
     }
 }
 
@@ -339,7 +493,8 @@ private fun SavedAccountRow(
     isCurrent: Boolean,
     switching: Boolean,
     onClick: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onToggleRole: () -> Unit
 ) {
     CxCard(
         modifier = Modifier.fillMaxWidth(),
@@ -368,12 +523,21 @@ private fun SavedAccountRow(
                         Spacer(Modifier.width(8.dp))
                         CxChip(text = "当前", color = SignColors.Accent)
                     }
+                    Spacer(Modifier.width(6.dp))
+                    CxChip(
+                        text = account.roleLabel,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onToggleRole),
+                        color = if (account.isSecondary) CxColors.TextTertiary else SignColors.Success
+                    )
                 }
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    text = maskPhone(account.phone),
-                    fontSize = 12.sp,
-                    color = CxColors.TextSecondary
+                CxDotText(
+                    text = maskPhone(account.phone) + " · 点击类型标签可切换主/副账号",
+                    fontSize = 11.sp,
+                    color = CxColors.TextSecondary,
+                    chipFontSize = 10.sp
                 )
             }
             if (switching) {

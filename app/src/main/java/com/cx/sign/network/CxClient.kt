@@ -1,14 +1,16 @@
 package com.cx.sign.network
 
+import com.cx.sign.CxApp
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -31,15 +33,72 @@ import kotlin.random.Random
 
 private const val TAG = "CxClient"
 
+/** 单张签到照片的本地大小上限：签到云盘只需要 1280px 小图，超过该值说明选到了超大原图/异常文件，直接拦下避免浪费配额。 */
+private const val MAX_SIGN_PHOTO_UPLOAD_BYTES = 8L * 1024L * 1024L
+
 // 学习通设备信息接口（sso）使用的 RSA-1024 公钥与 UA 盐，用来生成位置签到需要的 signConfig
 private const val LOC_RSA_PUB =
     "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC79d8Ot0hCbxxSISC6x8SCwTBspFSzlLKHJUYqoFNu1TSRaw4hEYkOnvEaL1VyoxV6HXcDrzwYvaFZaZaPQPFnfCHZy5dQwxcmifgSHqS+oKXw40Ys4cVIqnU5d90S7EWSRdBglX489jlqVaNcQSkDx2TYmC+DbAq9FV/BU09ISQIDAQAB"
-private const val LOC_SALT = "ipL\$TkeiEmfy1gTXb2XHrdLN0a@7c^vu"
+
+// 人脸档案照片重传使用的 pan-yz 应用凭证（学习通客户端公开参数，不包含用户信息）
+private const val PAN_FACE_APP_ID = "B44F2B1D-03D0-47FF-A458-B734A9BF1FD2"
+private const val PAN_FACE_SECRET = "E39AB4163EC677E5BF3F80199945B1B4"
+private const val ARCHIVE_FACE_MIN_BYTES = 1024
+private const val MAX_FACE_ARCHIVE_DOWNLOAD_BYTES = 8L * 1024L * 1024L
+private const val MAX_FACE_ARCHIVE_INFO_BYTES = 512L * 1024L
+private val ARCHIVE_FACE_OBJECT_ID_REGEX = Regex("^[A-Za-z0-9_-]{8,128}$")
+
+private val FACE_FORM_FIELDS = setOf(
+    "currentFaceId", "ifCFP", "faceEnc", "faceCode", "faceEncAid", "faceFailConfirmed"
+)
 
 /** 学习通协议客户端。覆盖登录、课程列表、活动发现、预签到、8 种签到类型、群签到。 */
-class CxClient {
+class CxClient(
+    private val httpClient: OkHttpClient? = null,
+    /** 该客户端所属账号 phone：用于按账号隔离设备指纹；为空时动态取当前登录账号 */
+    private val accountKey: String? = null
+) {
 
-    private val client get() = CxHttpClient.client
+    private val client get() = httpClient ?: CxHttpClient.client
+
+    /**
+     * 当前客户端所属账号的设备指纹（按账号隔离）：
+     * deviceId / deviceCode / OAID / App UA 后缀全部取自同一份账号档案，同一账号稳定不变、不同账号互不相同。
+     */
+    private fun effectiveAccountKey(): String =
+        accountKey?.takeIf { it.isNotBlank() } ?: DeviceIdentity.currentAccountKey()
+
+    private fun identity(): DeviceIdentity.AccountFingerprint =
+        DeviceIdentity.profileFor(effectiveAccountKey())
+
+    /** R1：当前账号的 WebView UA（带 schild 与设备后缀，与该账号设备档案一致）。 */
+    private fun webUa(): String = identity().webViewUa
+
+    /** R1/R13：当前账号的 App UA 与档案照片下载 UA 统一走设备指纹层，不再放过期版本常量。 */
+    private fun appUa(): String = identity().appUa
+
+    /** R2/R3：把风控信号统一上报给本机联动保护 + 事件记录（所有接口共用）。 */
+    private fun reportRisk(result: SignResult, message: String?) {
+        if (RiskSignalClassifier.isGuardSignal(result)) {
+            DeviceRiskGuard.report(effectiveAccountKey(), result, message?.take(160))
+        }
+    }
+
+    private fun riskException(result: SignResult, message: String): SignException {
+        reportRisk(result, message)
+        return SignException(result, message)
+    }
+
+    /** R2：签到/校验响应统一解析入口——解析后对平台风控类结果自动上报。 */
+    private fun parseSignResult(raw: String, submission: Boolean = true): SignResult {
+        val result = SignResult.fromRaw(raw)
+        reportRisk(result, raw.take(160))
+        if (submission) RequestPacer.noteSignOutcome(effectiveAccountKey(), result)
+        return result
+    }
+
+    private fun jsonRiskSignal(result: Int, errorMsg: String?): SignResult? =
+        RiskSignalClassifier.classifyError(result, errorMsg)
 
     /** 最近一次预签到页地址，位置签到提交时作为 Referer 通过服务端权鉴校验 */
     @Volatile
@@ -47,8 +106,20 @@ class CxClient {
 
     // ---------- 登录 ----------
 
+    /**
+     * 登录。
+     * R5：参数改用 HttpUrl 标准编码（密码里的 & / + / # 等字符不再破坏查询串或误入其他参数），
+     * 但 passport2 该接口实测只接受 GET（官方登录页同样把加密后的 pwd 放在查询串），故仍保留 GET 形式。
+     * 失败时用统一风控分类器给出 riskSignal，供登录页做冷却与提示。
+     */
     suspend fun login(phone: String, pwd: String, schoolId: String = ""): LoginResult = withContext(Dispatchers.IO) {
-        val url = "https://passport2.chaoxing.com/api/login?name=$phone&pwd=$pwd&schoolid=$schoolId&verify="
+        val url = "https://passport2.chaoxing.com/api/login".toHttpUrlOrNull()?.newBuilder()
+            ?.addQueryParameter("name", phone)
+            ?.addQueryParameter("pwd", pwd)
+            ?.addQueryParameter("schoolid", schoolId)
+            ?.addQueryParameter("verify", "")
+            ?.build()?.toString()
+            ?: "https://passport2.chaoxing.com/api/login?name=$phone&pwd=$pwd&schoolid=$schoolId&verify="
         try {
             val resp = client.newCall(Request.Builder().url(url).build()).execute()
             val body = resp.body?.string() ?: "{}"
@@ -58,35 +129,45 @@ class CxClient {
             // SSO step 2：把 passport2 返回的 token 喂给 mobilelearn，拿 mobilelearn 域的 cookie
             val token = j.optString("token").ifBlank { j.optString("passporttoken") }
             if (token.isNotBlank()) {
+                // R7：登录 → SSO 之间使用独立的 500~1200ms 拟人延迟（应急模式不涉及登录）
+                RequestPacer.humanDelay(phone, 500L, 1_200L)
                 val ssoUrl = "https://mobilelearn.chaoxing.com/login?token=$token&remember=true"
                 val ssoResp = client.newCall(
                     Request.Builder().url(ssoUrl)
-                        .header("User-Agent", CxHttpClient.UA).build()
+                        .header("User-Agent", webUa()).build()
                 ).execute()
-                Log.d(TAG, "SSO mobilelearn CODE=${ssoResp.code} FINAL_URL=${ssoResp.request.url}")
+                Log.d(TAG, "SSO mobilelearn CODE=${ssoResp.code}")
                 ssoResp.close()
             }
-            // 同样给 group.yd 和 im 也喂一下
+            // im.chaoxing.com 的证书 SAN 正常，可继续喂 SSO；group.yd.chaoxing.com 证书 SAN 为 *.chaoxing.com
+            // 不匹配其二级域名，且本项目无任何业务使用该域 Cookie，因此不再向它发送携带 token 的请求。
             val ssoTargets = listOf(
-                "https://group.yd.chaoxing.com/login?token=$token",
                 "https://im.chaoxing.com/login?token=$token"
             )
             for (t in ssoTargets) {
+                if (token.isNotBlank()) RequestPacer.humanDelay(phone, 500L, 1_200L)
                 runCatching {
                     client.newCall(
                         Request.Builder().url(t)
-                            .header("User-Agent", CxHttpClient.UA).build()
+                            .header("User-Agent", webUa()).build()
                     ).execute().close()
                 }
             }
 
+            val ok = j.optBoolean("result")
+            val errorMsg = j.optString("errorMsg", null)?.takeIf { it.isNotBlank() && it != "null" }
+            val signal = if (!ok) RiskSignalClassifier.classify(errorMsg.orEmpty()) else null
+            if (signal != null) reportRisk(signal, errorMsg)
             LoginResult(
-                result = j.optBoolean("result"),
+                result = ok,
                 uid = j.optLong("uid").takeIf { it > 0 },
                 realname = j.optString("realname", null),
                 schoolid = j.optString("schoolid", null),
-                errorMsg = j.optString("errorMsg", null)
+                errorMsg = errorMsg,
+                riskSignal = signal
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val msg = "${e.javaClass.simpleName}: ${e.message}\n${e.stackTraceToString().take(500)}"
             Log.e(TAG, "LOGIN_NET_ERR $msg")
@@ -94,19 +175,20 @@ class CxClient {
         }
     }
 
-    suspend fun parseSchoolName(): String = withContext(Dispatchers.IO) {
-        val url = "http://i.chaoxing.com/base?t=${System.currentTimeMillis()}"
-        val resp = client.newCall(Request.Builder().url(url).build()).execute()
-        val html = resp.body?.string() ?: ""
-        Jsoup.parse(html).selectFirst("#siteName")?.attr("title") ?: ""
-    }
-
-    /** 从 i.chaoxing.com/base 抓学校 fid (schoolid) */
-    suspend fun fetchSchoolIdFromBase(): String = withContext(Dispatchers.IO) {
-        val url = "http://i.chaoxing.com/base?t=${System.currentTimeMillis()}"
-        val resp = client.newCall(Request.Builder().url(url).build()).execute()
-        val html = resp.body?.string() ?: ""
-        // 尝试多种格式：var fid = "xxx" / data-fid="xxx" / schoolid=xxx / const fid = xxx
+    /**
+     * R5：一次请求同时解析「学校名称 + 学校 fid」，避免登录流程对 i.chaoxing.com/base 连发两次 GET。
+     * 返回 Pair(siteName, fid)；失败字段为空串。
+     */
+    suspend fun fetchSchoolInfo(): Pair<String, String> = withContext(Dispatchers.IO) {
+        val url = "https://i.chaoxing.com/base?t=${System.currentTimeMillis()}"
+        val html = runCatching {
+            client.newCall(Request.Builder().url(url).build()).execute().use { it.body?.string() ?: "" }
+        }.getOrDefault("")
+        if (html.isBlank()) return@withContext "" to ""
+        val siteName = runCatching {
+            Jsoup.parse(html).selectFirst("#siteName")?.attr("title") ?: ""
+        }.getOrDefault("")
+        var fid = ""
         listOf(
             // i.chaoxing.com/base 实际输出的是 var siteFid = '12';
             Regex("""var\s+siteFid\s*=\s*['"]?(\d+)""", RegexOption.IGNORE_CASE),
@@ -116,18 +198,20 @@ class CxClient {
             Regex("""fid\s*[:=]\s*["']?(\d+)["']?"""),
             Regex("""schoolId\s*[:=]\s*["']?(\d+)["']?""")
         ).forEach { re ->
-            re.find(html)?.groupValues?.get(1)?.let { fid ->
-                Log.e(TAG, "fetchSchoolIdFromBase found fid=$fid")
-                return@withContext fid
-            }
+            if (fid.isBlank()) re.find(html)?.groupValues?.get(1)?.let { fid = it }
         }
-        // 搜 input hidden 里的 fid
-        val doc = Jsoup.parse(html)
-        doc.select("input[name=fid]").firstOrNull()?.attr("value")?.let { return@withContext it }
-        doc.select("input[name=schoolid]").firstOrNull()?.attr("value")?.let { return@withContext it }
-        Log.e(TAG, "fetchSchoolIdFromBase NOT FOUND in htmlLen=${html.length}")
-        ""
+        if (fid.isBlank()) {
+            val doc = Jsoup.parse(html)
+            fid = doc.select("input[name=fid]").firstOrNull()?.attr("value").orEmpty()
+            if (fid.isBlank()) fid = doc.select("input[name=schoolid]").firstOrNull()?.attr("value").orEmpty()
+        }
+        siteName to fid
     }
+
+    suspend fun parseSchoolName(): String = fetchSchoolInfo().first
+
+    /** 从 i.chaoxing.com/base 抓学校 fid (schoolid)（兼容旧调用，内部复用 fetchSchoolInfo 的一次请求）。 */
+    suspend fun fetchSchoolIdFromBase(): String = fetchSchoolInfo().second
 
     // ---------- 课程 ----------
 
@@ -137,29 +221,65 @@ class CxClient {
             .add("courseFolderId", "0")
             .add("courseFolderSize", "0")
             .build()
-        val resp = client.newCall(
+        client.newCall(
             Request.Builder()
-                .url("http://mooc1-1.chaoxing.com/visit/courselistdata")
+                .url("https://mooc1-1.chaoxing.com/visit/courselistdata")
                 .post(form)
                 .build()
-        ).execute()
-        val html = resp.body?.string() ?: ""
-        val doc = Jsoup.parse(html)
-        doc.select(".course").mapNotNull { el ->
-            val a = el.selectFirst(".course-info a") ?: return@mapNotNull null
-            val href = a.attr("href")
-            val name = el.selectFirst(".course-name")?.attr("title") ?: el.selectFirst(".course-name")?.text() ?: ""
-            val query = href.substringAfter('?').split("&").associate {
-                val kv = it.split("=", limit = 2)
-                kv[0] to (kv.getOrNull(1) ?: "")
+        ).execute().use { resp ->
+            val html = resp.body?.string().orEmpty()
+            if (resp.code == 401 || resp.code == 403) {
+                throw riskException(SignResult.AUTH_FAILED, "登录态失效，请重新登录后再拉取课程")
             }
-            Course(
-                name = name,
-                courseId = query["courseid"] ?: return@mapNotNull null,
-                classId = query["clazzid"] ?: return@mapNotNull null,
-                image = el.selectFirst("img")?.attr("src") ?: "",
-                link = href
-            )
+            if (!resp.isSuccessful) {
+                throw SignException(SignResult.UNKNOWN, "拉取课程列表失败（HTTP ${resp.code}）")
+            }
+            if (html.isBlank()) {
+                throw SignException(SignResult.UNKNOWN, "拉取课程列表失败：接口返回空内容")
+            }
+            val lower = html.lowercase()
+            val looksLikeLogin = lower.contains("passport2.chaoxing.com") ||
+                lower.contains("用户登录") ||
+                lower.contains("请先登录") ||
+                (lower.contains("<title>") && lower.contains("登录") &&
+                    !lower.contains("course-list") && !lower.contains("courselist"))
+            if (looksLikeLogin) {
+                throw riskException(SignResult.AUTH_FAILED, "登录态失效，请重新登录后再拉取课程")
+            }
+            val doc = Jsoup.parse(html)
+            val courseEls = doc.select("li.course, .course")
+            val hasCourseContainer = doc.selectFirst("#courseList, .course-list, #courseNav") != null
+            val courses = courseEls.mapNotNull { el ->
+                val a = el.selectFirst(".course-info a") ?: el.selectFirst("a[href*=courseid]")
+                val href = a?.attr("href").orEmpty()
+                val name = el.selectFirst(".course-name")?.attr("title")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: el.selectFirst(".course-name")?.text().orEmpty()
+                val query = href.substringAfter('?', "").split("&").mapNotNull { part ->
+                    val kv = part.split("=", limit = 2)
+                    if (kv.size == 2) kv[0] to kv[1] else null
+                }.toMap()
+                // 新版课程卡片在 li 上直接带 courseId/clazzId，旧版从链接 query 解析，二者互为兜底
+                val courseId = el.attr("courseid").ifBlank { query["courseid"].orEmpty() }
+                val classId = el.attr("clazzid").ifBlank { query["clazzid"].orEmpty() }
+                if (courseId.isBlank() || classId.isBlank()) return@mapNotNull null
+                Course(
+                    name = name,
+                    courseId = courseId,
+                    classId = classId,
+                    image = el.selectFirst("img")?.attr("src").orEmpty(),
+                    link = href
+                )
+            }
+            // 完全识别不到课程页面结构时不能静默返回空列表（会把登录失效/风控页误显示成“暂无进行中的签到”）
+            if (courses.isEmpty() && !hasCourseContainer) {
+                val signal = RiskSignalClassifier.classify(html.take(2000))
+                if (signal != null) {
+                    throw riskException(signal, "拉取课程列表失败：${signal.display}")
+                }
+                throw SignException(SignResult.UNKNOWN, "拉取课程列表失败：未识别到课程页面（可能登录态失效或接口变化）")
+            }
+            courses
         }
     }
 
@@ -169,20 +289,46 @@ class CxClient {
         withContext(Dispatchers.IO) {
             val url = ("https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist" +
                 "?fid=$fid&courseId=$courseId&classId=$classId&_=${System.currentTimeMillis()}")
-            val resp = client.newCall(Request.Builder().url(url).build()).execute()
-            val raw = resp.body?.string() ?: "{}"
-            // 检测限流
-            runCatching { JSONObject(raw) }.getOrNull()?.let { j ->
-                if (j.optInt("result") == 0 && j.optString("errorMsg").contains("限制")) {
-                    throw SignException(SignResult.LIMITING, j.optString("errorMsg"))
+            client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (resp.code == 401 || resp.code == 403) {
+                    throw riskException(SignResult.AUTH_FAILED, "登录态失效，请重新登录")
                 }
-                if (j.optInt("result") == 0 && j.optString("errorMsg").contains("未登录")) {
-                    throw SignException(SignResult.AUTH_FAILED, "登录态失效")
+                if (!resp.isSuccessful) {
+                    throw SignException(SignResult.UNKNOWN, "拉取课程签到失败（HTTP ${resp.code}）")
                 }
-                val list = j.optJSONObject("data")?.optJSONArray("activeList")
-                list?.let { arr ->
-                    (0 until arr.length()).map { i ->
-                        val o = arr.getJSONObject(i)
+                if (raw.isBlank()) {
+                    throw SignException(SignResult.UNKNOWN, "拉取课程签到失败：接口返回空内容")
+                }
+                val j = runCatching { JSONObject(raw) }.getOrNull()
+                    ?: throw SignException(SignResult.UNKNOWN, "拉取课程签到失败：返回内容不是有效 JSON")
+                val err = j.optString("errorMsg").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                val resultCode = j.optInt("result", -1)
+                // R2：统一风控分类（限制访问 / 操作频繁 / 版本门 / 安全验证 / 登录失效）
+                val signal = RiskSignalClassifier.classify(err)
+                if (signal != null && (err.isNotBlank() || resultCode != 1)) {
+                    throw riskException(signal, err.ifBlank { when (signal) {
+                        SignResult.AUTH_FAILED -> "登录态失效"
+                        else -> signal.display
+                    } })
+                }
+                if (resultCode != 1) {
+                    val msg = err.ifBlank {
+                        j.optString("msg").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                    }
+                    if (msg.contains("未登录") || raw.contains("未登录")) {
+                        throw riskException(SignResult.AUTH_FAILED, "登录态失效")
+                    }
+                    // 接口明确返回失败时不能再静默当成“没有进行中的签到”，否则页面只会显示 0 条且没有报错
+                    throw SignException(
+                        SignResult.UNKNOWN,
+                        "拉取课程签到失败" + if (msg.isNotBlank()) "：$msg" else "（result=$resultCode）"
+                    )
+                }
+                val arr = j.optJSONObject("data")?.optJSONArray("activeList")
+                val result: List<ActivityBrief> = arr?.let { list ->
+                    (0 until list.length()).map { i ->
+                        val o = list.getJSONObject(i)
                         val rawType = o.optInt("type", 0)
                         val activeType = if (o.has("activeType") && !o.isNull("activeType")) {
                             o.optInt("activeType", rawType)
@@ -197,16 +343,21 @@ class CxClient {
                             nameOne = o.optString("nameOne").takeIf { it.isNotBlank() }
                         )
                     }
+                } ?: emptyList()
+                // R7 应急模式：发现任何进行中的签到/签退（status=1）即切换到 120~350ms 短间隔、取消长停顿
+                if (result.any { it.status == 1 }) {
+                    RequestPacer.enterEmergency(effectiveAccountKey())
                 }
-            } ?: emptyList()
+                result
+            }
         }
 
     suspend fun activityDetail(activeId: Long): ActivityDetail = withContext(Dispatchers.IO) {
         val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$activeId&type=1"
         val resp = client.newCall(Request.Builder().url(url).build()).execute()
         val j = JSONObject(resp.body?.string() ?: "{}")
-        // signDetail 与 getPPTActiveInfo 之间加入 300~500ms 随机延迟，避免连续请求突发
-        delay(Random.nextLong(300L, 501L))
+        // R7：signDetail 与 getPPTActiveInfo 之间加入 300~900ms 拟人延迟（应急模式下降为 120~350ms）
+        RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
         // signDetail 不下发人脸/验证码/签到码，需从 getPPTActiveInfo 补取。
         // 带 duid=&denc= 与 XHR 头时才按活动进行中状态下发 signCode（签到码/手势轨迹）。
         val infoData = runCatching {
@@ -356,31 +507,32 @@ class CxClient {
     ): String? = withContext(Dispatchers.IO) {
         val preUrl = buildPreSignUrl(courseId, classId, activity, uid, rcode)
         lastPreSignUrl = preUrl
-        Log.e(TAG, "preSign STEP1 URL=$preUrl")
+        Log.d(TAG, "preSign STEP1")
         val resp1 = client.newCall(Request.Builder().url(preUrl).build()).execute()
         val html = resp1.body?.string() ?: ""
         Log.e(TAG, "preSign STEP1 CODE=${resp1.code} htmlLen=${html.length}")
 
-        kotlinx.coroutines.delay(500)
+        // R7：固定 delay(500) 改为 300~900ms 随机拟人延迟（应急模式 120~350ms）
+        RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
 
         val aid = activity.id
         val analysisUrl = "https://mobilelearn.chaoxing.com/pptSign/analysis?vs=1&DB_STRATEGY=RANDOM&aid=$aid"
-        Log.e(TAG, "preSign STEP2 URL=$analysisUrl")
         val resp2 = client.newCall(Request.Builder().url(analysisUrl).build()).execute()
         val analysis = resp2.body?.string() ?: ""
-        Log.e(TAG, "preSign STEP2 CODE=${resp2.code} BODY=${analysis.take(300)}")
+        Log.d(TAG, "preSign STEP2 CODE=${resp2.code} len=${analysis.length}")
         val code = Regex("code='\\+'(.*?)'").find(analysis)?.groupValues?.get(1)
-        Log.e(TAG, "preSign STEP2 code=$code")
+        Log.d(TAG, "preSign STEP2 codeFound=${code != null}")
 
         code?.let {
             val analysis2Url = "https://mobilelearn.chaoxing.com/pptSign/analysis2?DB_STRATEGY=RANDOM&code=$it"
-            Log.e(TAG, "preSign STEP3 URL=$analysis2Url")
+            Log.d(TAG, "preSign STEP3")
             val resp3 = client.newCall(Request.Builder().url(analysis2Url).build()).execute()
             val body3 = resp3.body?.string() ?: ""
-            Log.e(TAG, "preSign STEP3 CODE=${resp3.code} BODY=${body3.take(300)}")
+            Log.d(TAG, "preSign STEP3 CODE=${resp3.code} len=${body3.length}")
         }
 
-        kotlinx.coroutines.delay(500)
+        // R7：固定 delay(500) 改为 300~900ms 随机拟人延迟（应急模式 120~350ms）
+        RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
 
         parsePreSignStatus(html)?.also { Log.e(TAG, "preSign RESULT=$it") }
     }
@@ -394,7 +546,8 @@ class CxClient {
         activity: ActivityDetail, uid: Long
     ): Boolean? = withContext(Dispatchers.IO) {
         runCatching {
-            kotlinx.coroutines.delay(1000)
+            // R7：固定 delay(1000) 改为 300~900ms 随机拟人延迟（应急模式 120~350ms）
+            RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
             val url = buildPreSignUrl(courseId, classId, activity, uid)
             val html = client.newCall(
                 Request.Builder().url(url)
@@ -425,13 +578,13 @@ class CxClient {
 
     private suspend fun stuSign(query: String): SignResult = withContext(Dispatchers.IO) {
         val fullUrl = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?$query"
-        Log.e(TAG, "stuSign URL=$fullUrl")
+        // R14：日志不再输出完整 URL（含 uid/姓名/坐标）与响应正文
         val resp = client.newCall(
             Request.Builder().url(fullUrl).build()
         ).execute()
         val body = resp.body?.string() ?: ""
-        Log.e(TAG, "stuSign CODE=${resp.code} BODY=[$body]")
-        SignResult.fromRaw(body)
+        Log.d(TAG, "stuSign CODE=${resp.code} len=${body.length}")
+        parseSignResult(body)
     }
 
     private fun qs(vararg pairs: Pair<String, String?>): String {
@@ -479,7 +632,7 @@ class CxClient {
             .build()
         val referer = lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign"
         val body = submitFormWithFaceConfirm(form, referer, "signNormal-face activeId=$activityId")
-        val result = SignResult.fromRaw(body)
+        val result = parseSignResult(body)
         if (result == SignResult.NEED_FACE && body.isNotBlank()) throw SignException(result, body)
         result
     }
@@ -495,23 +648,25 @@ class CxClient {
     ): SignResult = withContext(Dispatchers.IO) {
         val normalized = runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
             .getOrElse { throw SignException(SignResult.NEED_LOCATION, it.message ?: "经纬度格式不正确") }
+        // R12：位置确定后，每次点击签到都在提交前对小数点后 5、6 位随机偏移（误差 ≤10 米）
+        val submitted = LocationJitter.jitter(normalized)
 
         val auth = ensureLocationAuth()
         if (auth == null) {
             Log.e(TAG, "signLocation: 位置鉴权信息获取失败，locationResult 将不携带 signConfig")
         }
-        val locationResult = buildLocationResult(normalized, auth)
+        val locationResult = buildLocationResult(submitted, auth)
         val deviceCode = buildDeviceCode()
 
         val form = FormBody.Builder()
             .add("name", realname)
-            .add("address", normalized.text)
+            .add("address", submitted.text)
             .add("activeId", activityId.toString())
             .add("courseId", courseId)
             .add("uid", uid.toString())
             .add("clientip", "")
-            .add("latitude", normalized.latitude)
-            .add("longitude", normalized.longitude)
+            .add("latitude", submitted.latitude)
+            .add("longitude", submitted.longitude)
             .add("fid", fid.ifBlank { "0" })
             .add("appType", "15")
             .add("ifTiJiao", "1")
@@ -523,17 +678,18 @@ class CxClient {
             .addFaceSignFields(faceObjectId, faceEnc, faceCode)
             .build()
 
-        Log.e(TAG, "signLocation activeId=$activityId courseId=$courseId lat=${normalized.latitude} lng=${normalized.longitude} auth=${auth != null} faceId=${faceObjectId?.take(12)} faceEncLen=${faceEnc?.length ?: 0}")
+        // R14：日志不再输出精确经纬度与 uid 等敏感字段
+        Log.d(TAG, "signLocation activeId=$activityId auth=${auth != null}")
         val body = submitFormWithFaceConfirm(form, lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign", "signLocation activeId=$activityId")
-        val result = SignResult.fromRaw(body)
+        val result = parseSignResult(body)
         if (result == SignResult.NEED_FACE && body.isNotBlank()) {
             throw SignException(result, body)
         }
         result
     }
 
-    /** 学习通客户端同款设备指纹 deviceCode：对持久化 deviceId 做 AES/ECB/PKCS5Padding 后 Base64（稳定不随机） */
-    private fun buildDeviceCode(): String = DeviceIdentity.deviceCode
+    /** 学习通客户端同款设备指纹 deviceCode：对账号专属 deviceId 做 AES/ECB/PKCS5Padding 后 Base64（同账号稳定、跨账号隔离） */
+    private fun buildDeviceCode(): String = identity().deviceCode
 
     // ---------- 位置鉴权 ----------
 
@@ -542,26 +698,23 @@ class CxClient {
     @Volatile
     private var locationAuthCache: LocationAuth? = null
 
+    @Volatile
+    private var locationAuthIdentityKey: String = ""
+
     private fun md5Hex(s: String): String =
         MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
-    /** 学习通 App 的 UA：设备信息接口与位置签到接口只认带 schild 的客户端 UA（与 DeviceIdentity 同一设备档案） */
-    private fun appUa(): String {
-        val suffix = DeviceIdentity.appUaSuffix
-        val schild = md5Hex("(schild:$LOC_SALT) $suffix")
-        return "Dalvik/2.1.0 (Linux; U; Android ${DeviceIdentity.androidVersion}; " +
-            "${DeviceIdentity.deviceModel} Build/${DeviceIdentity.buildId}) (schild:$schild) $suffix"
-    }
-
     /**
      * 取当前登录会话的 sc / cxcid。服务端用 RSA(PKCS#1 v1.5) 加密 clientId 回传，
-     * 客户端用公钥做一次模幂即得设备信息；结果按进程缓存。
+     * 客户端用公钥做一次模幂即得设备信息；结果按账号缓存（前台客户端切换账号后自动失效重取）。
      */
     private suspend fun ensureLocationAuth(): LocationAuth? = withContext(Dispatchers.IO) {
-        locationAuthCache?.let { return@withContext it }
+        val identity = identity()
+        val sessionKey = effectiveAccountKey()
+        locationAuthCache?.takeIf { locationAuthIdentityKey == sessionKey }?.let { return@withContext it }
         val auth = runCatching {
-            val deviceId = DeviceIdentity.deviceId
+            val deviceId = identity.deviceId
             val info = JSONObject()
                 .put("app_name", "com.chaoxing.mobile")
                 .put("app_ver", DeviceIdentity.APP_VER)
@@ -574,7 +727,7 @@ class CxClient {
                 .put("dpi", DeviceIdentity.dpi)
                 .put("hardware", DeviceIdentity.hardware)
                 .put("mediaDrmId", "")
-                .put("oaid", "1004")
+                .put("oaid", identity.oaid)
                 .put("os_lang", "")
                 .put("os_name", "REL")
                 .put("os_ver", DeviceIdentity.androidVersion)
@@ -606,7 +759,10 @@ class CxClient {
             LocationAuth(j.optString("sc"), j.optString("cid"))
                 .takeIf { it.sc.isNotBlank() && it.cid.isNotBlank() }
         }.getOrNull()
-        if (auth != null) locationAuthCache = auth
+        if (auth != null) {
+            locationAuthCache = auth
+            locationAuthIdentityKey = sessionKey
+        }
         Log.e(TAG, "ensureLocationAuth result=${auth != null}")
         auth
     }
@@ -720,19 +876,157 @@ class CxClient {
     private data class FaceCheckResult(val enc: String, val code: String)
     private data class FaceSignInfo(val objectId: String, val enc: String, val code: String)
 
-    /** 取当前账号学籍照 objectId，仅在占位凭证被服务端拒绝时作为兜底（不会上传本地照片） */
-    suspend fun fetchArchiveFaceObjectId(): String? = withContext(Dispatchers.IO) {
-        runCatching {
+    /**
+     * R13：档案照片下载使用与当前账号 WebView UA 一致的客户端 UA（带 schild 与设备后缀），
+     * 不再写死 Chrome/120.0.0.0 造成 UA 前后不一致。
+     */
+    private fun archiveFaceUa(): String = webUa()
+
+    /**
+     * 拉取当前账号已存在的档案照片（仅保存在内存中用于完成服务端 1:1 校验）。
+     * 需要移动端 UA + Referer，否则 p.cldisk.com 会返回 403。
+     */
+    private fun readFaceResponseBytesLimited(body: okhttp3.ResponseBody, maxBytes: Long): ByteArray? {
+        if (body.contentLength() > maxBytes) return null
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        try {
+            body.byteStream().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (out.size().toLong() + n > maxBytes) return null
+                    out.write(buffer, 0, n)
+                }
+            }
+            return out.toByteArray()
+        } finally {
+            buffer.fill(0)
+        }
+    }
+
+    private suspend fun downloadArchiveFaceImage(objectId: String): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            val safeObjectId = objectId.trim()
+            if (!ARCHIVE_FACE_OBJECT_ID_REGEX.matches(safeObjectId)) return@withContext null
+            client.newCall(
+                Request.Builder()
+                    .url("https://p.cldisk.com/star4/$safeObjectId/origin.jpg")
+                    .header("User-Agent", archiveFaceUa())
+                    .header("Referer", "https://mobilelearn.chaoxing.com/")
+                    .build()
+            ).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val bytes = readFaceResponseBytesLimited(body, MAX_FACE_ARCHIVE_DOWNLOAD_BYTES) ?: return@use null
+                if (bytes.size > ARCHIVE_FACE_MIN_BYTES &&
+                    bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+                ) {
+                    bytes
+                } else {
+                    bytes.fill(0)
+                    null
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 将档案照片字节追加随机尾部后重新上传到 pan-yz，换取全新的合法 objectId 作为 currentFaceId。
+     * 全程仅在内存中处理，不落盘、不打印；上传副本用完后清零，调用方负责清零传入的原图字节。
+     */
+    private suspend fun uploadFaceToPan(uid: Long, rawFace: ByteArray): String = withContext(Dispatchers.IO) {
+        var uploadBytes: ByteArray? = null
+        var optimizedFace: ByteArray? = null
+        try {
+            val timestamp = System.currentTimeMillis().toString()
+            val nonce = Random.nextInt(1 shl 30).toString()
+            val params = sortedMapOf(
+                "appid" to PAN_FACE_APP_ID,
+                "nonce" to nonce,
+                "timestamp" to timestamp
+            )
+            val signature = md5Hex(params.entries.joinToString("") { "${it.key}#${it.value}#" } + PAN_FACE_SECRET).uppercase()
+            val url = "https://pan-yz.chaoxing.com/upload/v2".toHttpUrlOrNull()?.newBuilder()
+                ?.addQueryParameter("appid", PAN_FACE_APP_ID)
+                ?.addQueryParameter("nonce", nonce)
+                ?.addQueryParameter("timestamp", timestamp)
+                ?.addQueryParameter("signature", signature)
+                ?.build() ?: throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败：上传地址异常，请稍后重试")
+            // 强压缩到 ≤40KB 后再追加随机尾部字节改变 CRC，确保每次签到都生成新的 objectId（服务端不允许重复使用同一人脸凭证）
+            val prepared = FaceImageCompressor.compress(rawFace)
+            Log.d(TAG, "uploadFaceToPan faceBytes ${rawFace.size}->${prepared.size}")
+            if (prepared !== rawFace) optimizedFace = prepared
+            val bytes = prepared.copyOf(prepared.size + 8)
+            for (i in prepared.size until bytes.size) bytes[i] = Random.nextInt(256).toByte()
+            uploadBytes = bytes
+            val body = okhttp3.MultipartBody.Builder().setType(okhttp3.MultipartBody.FORM)
+                .addFormDataPart("file", "face_verify.jpg", bytes.toRequestBody("image/jpeg".toMediaTypeOrNull()))
+                .addFormDataPart("puid", uid.toString())
+                .build()
+            client.newCall(
+                Request.Builder().url(url)
+                    .header("User-Agent", appUa())
+                    .header("Accept-Language", "zh_CN")
+                    .post(body)
+                    .build()
+            ).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败（HTTP ${resp.code}）")
+                }
+                val j = runCatching { JSONObject(text) }.getOrNull()
+                    ?: throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败：返回内容异常")
+                if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
+                val oid = j.optString("objectId").takeUnless { it == "null" }.orEmpty()
+                if (oid.isBlank()) {
+                    throw SignException(
+                        SignResult.NEED_FACE,
+                        "上传人脸校验凭证失败：${panJsonMessage(j).ifBlank { "云盘未返回凭证编号" }}"
+                    )
+                }
+                oid
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PanUploadBlockedException) {
+            throw e
+        } catch (e: SignException) {
+            throw e
+        } catch (e: Exception) {
+            throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败：${CxHttpClient.describeError(e)}")
+        } finally {
+            uploadBytes?.fill(0)
+            optimizedFace?.fill(0)
+        }
+    }
+
+    /** 取当前账号档案照片的旧 objectId（来自 passport 档案照片配置） */
+    private suspend fun fetchArchiveFaceObjectId(): String? = withContext(Dispatchers.IO) {
+        try {
             val url = "https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc?DB_STRATEGY=DEFAULT"
             val body = client.newCall(
                 Request.Builder().url(url).header("User-Agent", appUa()).build()
-            ).execute().body?.string() ?: ""
-            Log.e(TAG, "collectionfilephotoEnc BODY=[${body.take(300)}]")
-            val data = JSONObject(body).optJSONObject("data") ?: return@runCatching null
+            ).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val responseBody = resp.body ?: return@withContext null
+                readFaceResponseBytesLimited(responseBody, MAX_FACE_ARCHIVE_INFO_BYTES)
+                    ?.toString(Charsets.UTF_8)
+                    ?: return@withContext null
+            }
+            val data = JSONObject(body).optJSONObject("data") ?: return@withContext null
             val oid = data.optString("objectId").takeUnless { it == "null" }.orEmpty()
                 .ifBlank { data.optString("oldObjectId").takeUnless { it == "null" }.orEmpty() }
-            oid.ifBlank { null }
-        }.getOrNull()
+            oid.trim().takeIf { ARCHIVE_FACE_OBJECT_ID_REGEX.matches(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** 用设备 sc/cxcid 伪造人脸活体 signToken，向 check-face-result 换取 faceEnc */
@@ -752,20 +1046,24 @@ class CxClient {
                 .put("cxtime", cxtime)
                 .put("signToken", signToken)
                 .toString()
-            val url = "https://mobilelearn.chaoxing.com/pptSign/check-face-result".toHttpUrlOrNull()!!
-                .newBuilder()
-                .addQueryParameter("DB_STRATEGY", "PRIMARY_KEY")
-                .addQueryParameter("STRATEGY_PARA", "activeId")
-                .addQueryParameter("activeId", activeId.toString())
-                .addQueryParameter("faceResult", faceJson)
-                .build()
-            val body = client.newCall(
-                Request.Builder().url(url)
-                    .header("User-Agent", appUa())
-                    .header("Referer", lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign")
-                    .build()
-            ).execute().body?.string() ?: ""
-            Log.e(TAG, "checkFaceResult activeId=$activeId faceId=${faceObjectId.take(12)} BODY=[${body.take(400)}]")
+            val url = "https://mobilelearn.chaoxing.com/pptSign/check-face-result".toHttpUrlOrNull()?.newBuilder()
+                ?.addQueryParameter("DB_STRATEGY", "PRIMARY_KEY")
+                ?.addQueryParameter("STRATEGY_PARA", "activeId")
+                ?.addQueryParameter("activeId", activeId.toString())
+                ?.addQueryParameter("faceResult", faceJson)
+                ?.build() ?: throw SignException(SignResult.NEED_FACE, "人脸校验接口地址异常，请稍后重试")
+            val body = try {
+                client.newCall(
+                    Request.Builder().url(url)
+                        .header("User-Agent", appUa())
+                        .header("Referer", lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign")
+                        .build()
+                ).execute().use { it.body?.string().orEmpty() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw SignException(SignResult.NEED_FACE, CxHttpClient.describeError(e))
+            }
             val j = runCatching { JSONObject(body) }.getOrNull()
                 ?: throw SignException(SignResult.NEED_FACE, "人脸校验接口返回异常: ${body.take(120)}")
             val status = j.optInt("status", j.optInt("result", 0))
@@ -785,43 +1083,70 @@ class CxClient {
             throw SignException(SignResult.NEED_FACE, msg)
         }
 
-    /** 隐私优先的人脸凭证：优先用不含真实人脸的占位 currentFaceId 换取 faceEnc，不需要上传任何照片。 */
-    private suspend fun prepareFaceSign(ctx: SignContext): FaceSignInfo? {
-        if (ctx.activity.openCheckFaceFlag != 1) return null
+    /**
+     * 准备人脸识别签到凭证：服务端会校验当前人脸与账号档案照片的 1:1 相似度，并要求 currentFaceId 为
+     * 每次新上传到 pan-yz 的合法 objectId（直接使用旧 objectId 或占位值会触发“签到环境异常”）。
+     * 这里仅在内存中读取账号自己的档案照片，强压缩为 ≤40KB 小图后重新上传，不采集摄像头、不落盘、不打印人脸信息。
+     */
+    private suspend fun prepareFaceCredential(activeId: Long, uid: Long): FaceSignInfo {
         val auth = ensureLocationAuth()
             ?: throw SignException(SignResult.NEED_FACE, "无法获取设备校验信息，暂时无法自动完成人脸校验，请稍后重试")
-        // 占位值 "1" 能通过 check-face-result 的设备签名校验；若服务端仍判定失败，
-        // 后续提交会收到 faceFail_N 并自动附带 faceFailConfirmed=1 完成确认，全程不采集、不上传人脸照片。
-        val candidates = LinkedHashSet<String>()
-        candidates.add("1")
-        ctx.faceObjectId?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
-        fetchArchiveFaceObjectId()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
-        var lastError: String? = null
-        for (id in candidates) {
-            try {
-                val result = requestFaceEnc(ctx.activity.id, id, auth)
-                Log.e(TAG, "prepareFaceSign OK candidate=${id.take(12)} faceEncLen=${result.enc.length}")
-                return FaceSignInfo(id, result.enc, result.code)
-            } catch (e: Exception) {
-                lastError = e.message
-                Log.e(TAG, "prepareFaceSign candidate=${id.take(12)} failed: ${e.message}")
+        val archiveId = fetchArchiveFaceObjectId()?.takeIf { it.isNotBlank() }
+            ?: throw SignException(SignResult.NEED_FACE, "未获取到账号档案照片，请先在官方学习通完成人脸信息采集后重试")
+        val archiveBytes = downloadArchiveFaceImage(archiveId)
+            ?: throw SignException(SignResult.NEED_FACE, "获取账号档案照片失败，请检查网络后重试")
+        try {
+            val objectId = try {
+                uploadFaceToPan(uid, archiveBytes)
+            } catch (e: PanUploadBlockedException) {
+                // 云盘未实名认证 / 上传额度受限时，退回用档案照片原 objectId 尝试换取本轮 faceEnc；
+                // 若服务端拒绝，则把明确的实名认证指引交给调用方，而不是吞成笼统的“稍后重试”。
+                val fallback = runCatching { requestFaceEnc(activeId, archiveId, auth) }.getOrNull()
+                if (fallback != null && fallback.enc.isNotBlank()) {
+                    return FaceSignInfo(archiveId, fallback.enc, fallback.code)
+                }
+                throw SignException(SignResult.NEED_FACE, "上传人脸校验失败：${e.message}")
             }
+            val result = requestFaceEnc(activeId, objectId, auth)
+            return FaceSignInfo(objectId, result.enc, result.code)
+        } finally {
+            archiveBytes.fill(0)
         }
-        throw SignException(
-            SignResult.NEED_FACE,
-            lastError?.takeIf { it.isNotBlank() } ?: "人脸识别自动校验失败，请稍后重试"
-        )
     }
 
     private fun FormBody.Builder.addFaceSignFields(
         faceObjectId: String? = null, faceEnc: String? = null, faceCode: String? = null
     ): FormBody.Builder = apply {
         add("currentFaceId", faceObjectId.orEmpty())
-        add("ifCFP", "0")
+        add("ifCFP", if (!faceEnc.isNullOrBlank()) "1" else "0")
         add("faceEnc", faceEnc.orEmpty())
         add("faceCode", faceCode.orEmpty())
         add("faceEncAid", "")
         add("faceFailConfirmed", "0")
+    }
+
+    private fun FormBody.fieldPairs(): List<Pair<String, String>> =
+        (0 until size).map { name(it) to value(it) }
+
+    /**
+     * 官方签到页在扫到二维码后、提交 stuSignajax 前会先调一次 signDetail（带 msg=二维码里的 Code），
+     * 用于校验二维码并建立当前签到页环境；缺少这一步时服务端可能返回“签到环境异常，请重新进入签到页”。
+     */
+    private suspend fun confirmQrScanEnv(activeId: Long, msg: String) = withContext(Dispatchers.IO) {
+        try {
+            val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$activeId&type=1&msg=" +
+                java.net.URLEncoder.encode(msg, "UTF-8")
+            client.newCall(
+                Request.Builder().url(url)
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                    .build()
+            ).execute().close()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 环境确认失败不阻断后续提交，由服务端最终校验结果决定
+        }
     }
 
     private suspend fun postStuSignForm(form: FormBody, referer: String, logTag: String): String =
@@ -837,23 +1162,91 @@ class CxClient {
                     .build()
             ).execute()
             val body = resp.body?.string() ?: ""
-            Log.e(TAG, "$logTag POST CODE=${resp.code} BODY=[$body]")
+            Log.d(TAG, "$logTag POST CODE=${resp.code} len=${body.length}")
             body
         }
 
-    /** 提交表单；若服务端返回 faceFail_N，自动按官方确认流程附带 faceFailConfirmed=1 重试一次。 */
+    /**
+     * 提交表单；按官方签到页流程自动处理：
+     * - validate_<enc2>：先由服务端下发环境校验标识，再完成滑块并把 enc2 + validate 一起重提；
+     * - faceFail_N：确认人脸校验结果后带 faceFailCode + faceFailConfirmed=1 重试；
+     * - checkFace_<enc2>：用档案照片重新生成全新的人脸凭证（新 objectId），再带 enc2 重试。
+     */
     private suspend fun submitFormWithFaceConfirm(form: FormBody, referer: String, logTag: String): String {
-        val firstBody = postStuSignForm(form, referer, logTag)
-        val failCode = FaceSignProtocol.parseFaceFailCode(firstBody) ?: return firstBody
-        Log.e(TAG, "$logTag faceFail=$failCode, retry with faceFailConfirmed=1")
-        val fields = (0 until form.size).map { form.name(it) to form.value(it) }
-        val builder = FormBody.Builder()
-        FaceSignProtocol.confirmFields(fields, failCode).forEach { (k, v) -> builder.add(k, v) }
-        val body = postStuSignForm(builder.build(), referer, "$logTag-confirm")
-        if (FaceSignProtocol.parseFaceFailCode(body) != null || body.trim().equals("false", ignoreCase = true)) {
-            throw SignException(SignResult.NEED_FACE, "已确认跳过人脸识别，但服务端仍未接受本次签到，请稍后重试")
+        var current = form
+        var confirmAttempted = false
+        var checkFaceAttempted = false
+        var validateAttempted = false
+        var lastBody = ""
+        var round = 0
+        while (round < 5) {
+            val body = postStuSignForm(current, referer, if (round == 0) logTag else "$logTag-r$round")
+            lastBody = body
+            val trimmed = body.trim()
+
+            if (trimmed.startsWith("validate_")) {
+                if (validateAttempted) break
+                validateAttempted = true
+                val enc2 = trimmed.removePrefix("validate_").trim()
+                val validate = solveCaptcha()
+                val fields = current.fieldPairs()
+                val builder = FormBody.Builder()
+                fields.forEach { (k, v) ->
+                    when (k) {
+                        "enc2" -> builder.add("enc2", enc2)
+                        "validate" -> builder.add("validate", validate)
+                        else -> builder.add(k, v)
+                    }
+                }
+                if (fields.none { it.first == "enc2" }) builder.add("enc2", enc2)
+                if (fields.none { it.first == "validate" }) builder.add("validate", validate)
+                Log.e(TAG, "$logTag validate requested, retry with enc2 len=${enc2.length} solveLen=${validate.length}")
+                current = builder.build()
+                round++
+                continue
+            }
+
+            val failCode = FaceSignProtocol.parseFaceFailCode(trimmed)
+            if (failCode != null) {
+                if (confirmAttempted) break
+                confirmAttempted = true
+                val builder = FormBody.Builder()
+                FaceSignProtocol.confirmFields(current.fieldPairs(), failCode).forEach { (k, v) -> builder.add(k, v) }
+                Log.e(TAG, "$logTag faceFail=$failCode, retry with faceFailConfirmed=1")
+                current = builder.build()
+                round++
+                continue
+            }
+
+            if (trimmed.startsWith("checkFace_")) {
+                if (checkFaceAttempted) break
+                checkFaceAttempted = true
+                val enc2 = trimmed.removePrefix("checkFace_").trim()
+                val fields = current.fieldPairs()
+                val activeId = fields.firstOrNull { it.first == "activeId" }?.second?.toLongOrNull()
+                val uid = fields.firstOrNull { it.first == "uid" }?.second?.toLongOrNull()
+                if (activeId == null || uid == null) {
+                    throw SignException(SignResult.NEED_FACE, "无法刷新当前人脸校验信息，请稍后重试")
+                }
+                val freshFace = prepareFaceCredential(activeId, uid)
+                val builder = FormBody.Builder()
+                fields.forEach { (k, v) ->
+                    if (k != "enc2" && k !in FACE_FORM_FIELDS) builder.add(k, v)
+                }
+                builder.add("enc2", enc2)
+                builder.addFaceSignFields(freshFace.objectId, freshFace.enc, freshFace.code)
+                Log.e(TAG, "$logTag checkFace requested, retry with fresh face credential")
+                current = builder.build()
+                round++
+                continue
+            }
+
+            return body
         }
-        return body
+        if (FaceSignProtocol.parseFaceFailCode(lastBody.trim()) != null) {
+            throw SignException(SignResult.NEED_FACE, "已确认人脸校验结果，但服务端仍未接受本次签到，请稍后重试")
+        }
+        return lastBody
     }
 
     /**
@@ -871,8 +1264,10 @@ class CxClient {
             runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
                 .getOrElse { throw SignException(SignResult.NEED_LOCATION, it.message ?: "经纬度格式不正确") }
         }
-        val locAuth = if (normalized != null) ensureLocationAuth() else null
-        val locationJson = normalized?.let { loc ->
+        // R12：每次提交前对经纬度小数第 5、6 位随机偏移（误差 ≤10 米）
+        val submitted = normalized?.let { LocationJitter.jitter(it) }
+        val locAuth = if (submitted != null) ensureLocationAuth() else null
+        val locationJson = submitted?.let { loc ->
             JSONObject()
                 .put("result", 1)
                 .put("address", loc.text)
@@ -880,15 +1275,15 @@ class CxClient {
                 .put("latitude", loc.latitude.toDoubleOrNull() ?: 0.0)
                 .toString()
         }.orEmpty()
-        val locationResult = normalized?.let { buildLocationResult(it, locAuth) }.orEmpty()
+        val locationResult = submitted?.let { buildLocationResult(it, locAuth) }.orEmpty()
         val formBuilder = FormBody.Builder()
         PhotoSignRequest.fields(
             activeId = activityId, uid = uid, fid = fid, realname = realname,
             objectId = objectId, courseId = courseId, validate = validate,
             deviceCode = buildDeviceCode(),
-            latitude = normalized?.latitude ?: "-1",
-            longitude = normalized?.longitude ?: "-1",
-            address = normalized?.text.orEmpty(),
+            latitude = submitted?.latitude ?: "-1",
+            longitude = submitted?.longitude ?: "-1",
+            address = submitted?.text.orEmpty(),
             locationJson = locationJson,
             locationResult = locationResult
         ).forEach { (key, value) -> formBuilder.add(key, value) }
@@ -900,7 +1295,7 @@ class CxClient {
         if (body.trim().equals("false", ignoreCase = true)) {
             throw SignException(SignResult.UNKNOWN, "服务端未接受本次拍照签到，请确认活动仍在进行后重试")
         }
-        val result = SignResult.fromRaw(body)
+        val result = parseSignResult(body)
         if ((result == SignResult.NEED_FACE || result == SignResult.LOCATION_OUT_OF_RANGE ||
                 result == SignResult.NEED_LOCATION) && body.isNotBlank()) throw SignException(result, body)
         result
@@ -925,8 +1320,10 @@ class CxClient {
             runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
                 .getOrElse { throw SignException(SignResult.NEED_LOCATION, it.message ?: "经纬度格式不正确") }
         }
-        val locAuth = if (normalized != null) ensureLocationAuth() else null
-        val locationJson = normalized?.let { loc ->
+        // R12：每次提交前对经纬度小数第 5、6 位随机偏移（误差 ≤10 米）
+        val submitted = normalized?.let { LocationJitter.jitter(it) }
+        val locAuth = if (submitted != null) ensureLocationAuth() else null
+        val locationJson = submitted?.let { loc ->
             JSONObject()
                 .put("result", 1)
                 .put("address", loc.text)
@@ -934,11 +1331,11 @@ class CxClient {
                 .put("latitude", loc.latitude.toDoubleOrNull() ?: 0.0)
                 .toString()
         }.orEmpty()
-        val locationResult = normalized?.let { buildLocationResult(it, locAuth) }.orEmpty()
+        val locationResult = submitted?.let { buildLocationResult(it, locAuth) }.orEmpty()
         if (!skipCheck) {
             val checkUrl = "https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/checkSignCode?" +
                 qs("activeId" to activityId.toString(), "signCode" to code)
-            Log.e(TAG, "checkSignCode GET activeId=$activityId code=$code")
+            Log.e(TAG, "checkSignCode GET activeId=$activityId")
             val checkResp = client.newCall(
                 Request.Builder().url(checkUrl)
                     .header("User-Agent", appUa())
@@ -946,13 +1343,23 @@ class CxClient {
                     .build()
             ).execute()
             val checkBody = checkResp.body?.string() ?: "{}"
-            Log.e(TAG, "checkSignCode CODE=${checkResp.code} BODY=[$checkBody]")
+            Log.e(TAG, "checkSignCode CODE=${checkResp.code} bodyLen=${checkBody.length}")
             val j = runCatching { JSONObject(checkBody) }.getOrNull() ?: JSONObject()
             if (j.optInt("result") != 1) {
                 val msg = j.optString("errorMsg").ifBlank { "签到码或手势验证失败" }
+                // R2：先归类平台风控信号（验证码/限流/版本门/登录失效），其余再按签到码错误处理
+                val signal = RiskSignalClassifier.classify(msg)
+                if (signal != null && signal in setOf(
+                        SignResult.LIMITING, SignResult.FREQUENCY_LIMIT, SignResult.VERSION_GATE,
+                        SignResult.ENVIRONMENT_ERROR, SignResult.AUTH_FAILED, SignResult.NEED_VALIDATE
+                    )
+                ) {
+                    throw riskException(signal, msg)
+                }
                 throw SignException(SignResult.CODE_INVALID, msg)
             }
-            kotlinx.coroutines.delay(200)
+            // R7：验证码校验失败后的重试间隔也纳入应急节奏控制
+            RequestPacer.humanDelay(effectiveAccountKey(), 150L, 350L)
         }
 
         val form = FormBody.Builder()
@@ -960,8 +1367,8 @@ class CxClient {
             .add("courseId", courseId)
             .add("uid", uid.toString())
             .add("clientip", "")
-            .add("latitude", normalized?.latitude ?: "-1")
-            .add("longitude", normalized?.longitude ?: "-1")
+            .add("latitude", submitted?.latitude ?: "-1")
+            .add("longitude", submitted?.longitude ?: "-1")
             .add("appType", "15")
             .add("fid", fid.ifBlank { "0" })
             .add("name", realname)
@@ -975,7 +1382,7 @@ class CxClient {
             .addFaceSignFields(faceObjectId, faceEnc, faceCode)
             .build()
         val body = submitFormWithFaceConfirm(form, referer, "signWithCode activeId=$activityId loc=${normalized != null}")
-        val result = SignResult.fromRaw(body)
+        val result = parseSignResult(body)
         if ((result == SignResult.LOCATION_OUT_OF_RANGE || result == SignResult.NEED_LOCATION ||
                 result == SignResult.NEED_FACE) && body.isNotBlank()) {
             throw SignException(result, body)
@@ -997,8 +1404,10 @@ class CxClient {
             runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
                 .getOrElse { throw SignException(SignResult.NEED_LOCATION, it.message ?: "经纬度格式不正确") }
         }
-        val locAuth = if (normalized != null) ensureLocationAuth() else null
-        val locationJson = normalized?.let { loc ->
+        // R12：每次提交前对经纬度小数第 5、6 位随机偏移（误差 ≤10 米）
+        val submitted = normalized?.let { LocationJitter.jitter(it) }
+        val locAuth = if (submitted != null) ensureLocationAuth() else null
+        val locationJson = submitted?.let { loc ->
             JSONObject()
                 .put("result", 1)
                 .put("address", loc.text)
@@ -1006,7 +1415,7 @@ class CxClient {
                 .put("latitude", loc.latitude.toDoubleOrNull() ?: 0.0)
                 .toString()
         }.orEmpty()
-        val locationResult = normalized?.let { buildLocationResult(it, locAuth) }.orEmpty()
+        val locationResult = submitted?.let { buildLocationResult(it, locAuth) }.orEmpty()
         val form = FormBody.Builder()
             .add("enc", enc.trim())
             .add("name", realname)
@@ -1016,8 +1425,8 @@ class CxClient {
             .add("clientip", "")
             .add("useragent", "")
             .add("location", locationJson)
-            .add("latitude", normalized?.latitude ?: "-1")
-            .add("longitude", normalized?.longitude ?: "-1")
+            .add("latitude", submitted?.latitude ?: "-1")
+            .add("longitude", submitted?.longitude ?: "-1")
             .add("fid", fid.ifBlank { "0" })
             .add("appType", "15")
             .add("deviceCode", buildDeviceCode())
@@ -1028,9 +1437,9 @@ class CxClient {
             .add("locationResult", locationResult)
             .addFaceSignFields(faceObjectId, faceEnc, faceCode)
             .build()
-        Log.e(TAG, "signQrCode activeId=$activityId courseId=$courseId enc=$enc loc=${normalized != null}")
-        val body = submitFormWithFaceConfirm(form, referer, "signQrCode activeId=$activityId")
-        val result = SignResult.fromRaw(body)
+        Log.d(TAG, "signQrCode activeId=$activityId loc=${submitted != null}")
+        var body = submitFormWithFaceConfirm(form, referer, "signQrCode activeId=$activityId")
+        val result = parseSignResult(body)
         if (result != SignResult.SUCCESS && result != SignResult.ALREADY && body.isNotBlank()) {
             throw SignException(result, body)
         }
@@ -1066,7 +1475,7 @@ class CxClient {
             val enc = d.optString("enc").takeIf { it.isNotBlank() && it != "null" }
                 ?: return@runCatching null
             val sc = d.optString("signCode").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
-            Log.e(TAG, "refreshQrCode aid=$activeId enc=${enc.take(8)}.. signCode=$sc")
+            Log.e(TAG, "refreshQrCode aid=$activeId encLen=${enc.length} hasSignCode=${sc.isNotBlank()}")
             RefreshedQr(enc, sc)
         }.getOrNull()
     }
@@ -1170,7 +1579,7 @@ class CxClient {
         val type = "slide"
         val version = "1.1.20"
         val referer = lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign"
-        val ua = CxHttpClient.UA
+        val ua = webUa()
         var lastError = "验证码识别失败"
         for (attempt in 1..3) {
             try {
@@ -1258,7 +1667,7 @@ class CxClient {
                         .build()
                 ).execute().body?.string() ?: ""
                 j = parseJsonp(resultBody)
-                Log.e(TAG, "solveCaptcha attempt=$attempt x=$x result=${resultBody.take(300)}")
+                Log.e(TAG, "solveCaptcha attempt=$attempt x=$x valid=${j.optBoolean("result", false)}")
                 if (j.optInt("error", 0) == 1) {
                     lastError = j.optString("msg").ifBlank { "验证码校验失败" }
                     continue
@@ -1335,7 +1744,7 @@ class CxClient {
                 ?: return@runCatching null
             val pwd = im.optString("password")
             if (pwd.isBlank() || pwd == "null") return@runCatching null
-            Log.e(TAG, "fetchImAccount username=$username pwdLen=${pwd.length}")
+            Log.d(TAG, "fetchImAccount pwdLen=${pwd.length}")
             ImAccount(username, resolveImPassword(pwd))
         }.getOrNull()
     }
@@ -1366,7 +1775,7 @@ class CxClient {
                 val code = resp.code
                 val body = resp.body?.string() ?: ""
                 if (code != 200) {
-                    Log.e(TAG, "fetchImToken failed code=$code ct=$ct body=${body.take(200)}")
+                    Log.d(TAG, "fetchImToken failed code=$code len=${body.length}")
                     return@runCatching null
                 }
                 val j = JSONObject(body)
@@ -1375,7 +1784,7 @@ class CxClient {
                 val user = j.optJSONObject("user")
                 val uname = user?.optString("username")?.takeIf { it.isNotBlank() } ?: account.username
                 val uuid = user?.optString("uuid").orEmpty()
-                Log.e(TAG, "fetchImToken ok username=$uname tokenLen=${token.length}")
+                Log.d(TAG, "fetchImToken ok tokenLen=${token.length}")
                 ImSession(token, uname, uuid)
             }.onFailure { Log.e(TAG, "fetchImToken error ct=$ct: ${it.message}") }.getOrNull()
             if (result != null) return@withContext result
@@ -1395,21 +1804,32 @@ class CxClient {
 
     /** 拉取当前账号加入的群聊列表（环信 joined_chatgroups） */
     suspend fun listGroups(uid: String): List<GroupBrief> = withContext(Dispatchers.IO) {
-        val session = ensureImSession()
+        var session = ensureImSession()
             ?: throw Exception("无法获取群聊登录凭证（环信 IM），请确认学习通登录状态后重试")
         val url = "https://a1-vip6.easemob.com/cx-dev/cxstudy/users/${session.username}/joined_chatgroups" +
             "?detail=true&version=v3&pagenum=1&pagesize=200"
-        val resp = client.newCall(
+        fun request(s: ImSession) = client.newCall(
             Request.Builder().url(url)
-                .header("Authorization", "Bearer ${session.token}")
+                .header("Authorization", "Bearer ${s.token}")
                 .header("User-Agent", "Easemob-SDK(Android) 4.9.0.1")
                 .header("Accept", "application/json")
                 .build()
         ).execute()
-        val body = resp.body?.string() ?: ""
-        if (resp.code != 200) {
-            Log.e(TAG, "listGroups CODE=${resp.code} BODY=${body.take(300)}")
-            throw Exception("拉取群聊列表失败（HTTP ${resp.code}）")
+
+        var resp = request(session)
+        var code = resp.code
+        var body = resp.body?.string() ?: ""
+        // 环信 token 过期时接口返回 401：强制刷新 IM 凭证后重试一次，避免整个群列表刷新直接失败
+        if (code == 401) {
+            runCatching { resp.close() }
+            session = ensureImSession(force = true) ?: session
+            resp = request(session)
+            code = resp.code
+            body = resp.body?.string() ?: ""
+        }
+        if (code != 200) {
+            Log.d(TAG, "listGroups CODE=$code len=${body.length}")
+            throw Exception("拉取群聊列表失败（HTTP $code）")
         }
         val arr = JSONObject(body).optJSONArray("data") ?: return@withContext emptyList()
         val result = mutableListOf<GroupBrief>()
@@ -1425,7 +1845,7 @@ class CxClient {
                 ?: "群聊${chatId.takeLast(4)}"
             result += GroupBrief(chatId = chatId, name = name)
         }
-        Log.e(TAG, "listGroups 返回 ${result.size} 个群聊: ${result.joinToString { "${it.name}(${it.chatId})" }}")
+        Log.d(TAG, "listGroups 返回 ${result.size} 个群聊")
         result
     }
 
@@ -1453,16 +1873,41 @@ class CxClient {
                 .build()
         ).execute()
 
-        var resp = requestRoaming(session)
-        if (resp.code == 401) {
-            runCatching { resp.close() }
-            session = ensureImSession(force = true) ?: session
-            resp = requestRoaming(session)
+        // 漫游接口偶发网络抖动/5xx 时有限重试；401 时强制刷新 IM token 后重试一次。
+        var resp: okhttp3.Response? = null
+        var lastError: Exception? = null
+        for (attempt in 0 until 3) {
+            try {
+                val r = requestRoaming(session)
+                when {
+                    r.code == 401 && attempt == 0 -> {
+                        runCatching { r.close() }
+                        session = ensureImSession(force = true) ?: session
+                        continue
+                    }
+                    r.code in 500..599 && attempt < 2 -> {
+                        runCatching { r.close() }
+                        RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
+                        continue
+                    }
+                    else -> {
+                        resp = r
+                        break
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt >= 2) break
+                RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
+            }
         }
-        val body = resp.body?.string() ?: ""
-        val code = resp.code
+        val finalResp = resp ?: throw (lastError ?: Exception("拉取群消息失败，请稍后重试"))
+        val body = finalResp.body?.string() ?: ""
+        val code = finalResp.code
         if (code != 200) {
-            Log.e(TAG, "listGroupActivities roaming chatId=$chatId CODE=$code BODY=${body.take(300)}")
+            Log.d(TAG, "listGroupActivities roaming chatId=$chatId CODE=$code len=${body.length}")
             throw Exception("拉取群消息失败（HTTP $code）")
         }
         val messages = JSONObject(body).optJSONObject("data")?.optJSONArray("msgs")
@@ -1482,11 +1927,11 @@ class CxClient {
         val candidates = unique.filter { it.timestamp <= 0L || it.timestamp >= recentLimit }.take(8)
         val result = mutableListOf<GroupActivityBrief>()
         for ((index, card) in candidates.withIndex()) {
-            // 同一群的候选卡片详情不再背靠背连续请求：拉取间隔加入随机延迟
-            if (index > 0) delay(Random.nextLong(250L, 601L))
+            // R7：同一群的候选卡片详情不再背靠背连续请求，改为 300~900ms 随机拟人延迟（应急模式 120~350ms）
+            if (index > 0) RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
             val aid = card.activeId.toString()
-            // 接口偶发超时时，用「卡片发布时间很近」兜底，避免把正在进行中的签到漏掉
-            val recentFallback = card.timestamp > 0L && card.timestamp >= now - 2 * 60 * 60 * 1000L
+            // 详情偶发超时/失败时，在候选时间窗内保守判为进行中，避免长有效期签到因一次详情失败被漏掉
+            val recentFallback = card.timestamp > 0L && card.timestamp >= now - 6 * 60 * 60 * 1000L
             val active: Boolean = if (card.courseId.isNotBlank() || card.classId.isNotBlank()) {
                 val j = fetchCourseSignDetailRaw(card.activeId)
                 if (j != null) j.optInt("status", -1) == 1 else recentFallback
@@ -1516,32 +1961,43 @@ class CxClient {
         }
         Log.e(TAG, "listGroupActivities chatId=$chatId 卡片=${cards.size} 进行中=${result.size} " +
             result.joinToString { "${it.activeId}:${it.name}:course=${it.courseId}/${it.classId}" })
+        if (result.isNotEmpty()) RequestPacer.enterEmergency(effectiveAccountKey())
         result
     }
 
     private suspend fun fetchCourseSignDetailRaw(activeId: Long): JSONObject? = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$activeId&type=1"
-            val resp = client.newCall(Request.Builder().url(url).build()).execute()
-            val body = resp.body?.string() ?: return@runCatching null
-            if (body.isBlank() || body.trim() == "null") return@runCatching null
-            JSONObject(body)
-        }.getOrNull()
+        repeat(2) { attempt ->
+            val result = runCatching {
+                val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$activeId&type=1"
+                val resp = client.newCall(Request.Builder().url(url).build()).execute()
+                val body = resp.body?.string() ?: return@runCatching null
+                if (resp.code != 200 || body.isBlank() || body.trim() == "null") return@runCatching null
+                JSONObject(body)
+            }
+            result.getOrNull()?.let { return@withContext it }
+            if (attempt == 0) RequestPacer.humanDelay(effectiveAccountKey(), 250L, 600L)
+        }
+        null
     }
 
     private suspend fun fetchGroupSignDetailRaw(activeId: String): JSONObject? = withContext(Dispatchers.IO) {
-        runCatching {
-            val url = "https://mobilelearn.chaoxing.com/sign/getSignDetail?id=$activeId"
-            val resp = client.newCall(
-                Request.Builder().url(url)
-                    .header("User-Agent", appUa())
-                    .header("Referer", "https://mobilelearn.chaoxing.com/")
-                    .build()
-            ).execute()
-            val body = resp.body?.string() ?: return@runCatching null
-            if (body.isBlank() || body.trim() == "null") return@runCatching null
-            JSONObject(body)
-        }.getOrNull()
+        repeat(2) { attempt ->
+            val result = runCatching {
+                val url = "https://mobilelearn.chaoxing.com/sign/getSignDetail?id=$activeId"
+                val resp = client.newCall(
+                    Request.Builder().url(url)
+                        .header("User-Agent", appUa())
+                        .header("Referer", "https://mobilelearn.chaoxing.com/")
+                        .build()
+                ).execute()
+                val body = resp.body?.string() ?: return@runCatching null
+                if (resp.code != 200 || body.isBlank() || body.trim() == "null") return@runCatching null
+                JSONObject(body)
+            }
+            result.getOrNull()?.let { return@withContext it }
+            if (attempt == 0) RequestPacer.humanDelay(effectiveAccountKey(), 250L, 600L)
+        }
+        null
     }
 
     private fun jsonTimeMs(j: JSONObject, key: String): Long {
@@ -1623,27 +2079,20 @@ class CxClient {
                 client.newCall(
                     Request.Builder().url(pcUrl)
                         .header("Referer", "https://mobilelearn.chaoxing.com/")
-                        .header("User-Agent", CxHttpClient.UA)
+                        .header("User-Agent", webUa())
                         .build()
                 ).execute()
             }.getOrNull()
             val html = pcResp?.body?.string() ?: ""
-            val preview = html.take(500).replace(Regex("\\s+"), " ")
-            Log.e(TAG, "groupPreStuSign PC activeId=$activeId CODE=${pcResp?.code} htmlLen=${html.length}")
-            Log.e(TAG, "groupPreStuSign PC HTML=$preview")
-            // 分批打完整 HTML
-            val chunk = 800
-            for (i in 0 until html.length step chunk) {
-                val seg = html.substring(i, minOf(i + chunk, html.length))
-                Log.e(TAG, "groupPreStuSign PC HTML[$i..${i+seg.length}]=${seg.replace('\n',' ')}")
-            }
+            // R14：日志脱敏——不再输出页面 HTML 原文（可能含姓名/位置/签到参数）
+            Log.d(TAG, "groupPreStuSign PC activeId=$activeId CODE=${pcResp?.code} htmlLen=${html.length}")
 
             // 群签详情接口能直接给出 otherId / ifPhoto，比从 HTML 猜类型更可靠（位置签到必备）
             val detailJson = runCatching {
                 val resp = client.newCall(
                     Request.Builder()
                         .url("https://mobilelearn.chaoxing.com/sign/getSignDetail?id=$activeId")
-                        .header("User-Agent", CxHttpClient.UA)
+                        .header("User-Agent", webUa())
                         .header("Referer", "https://mobilelearn.chaoxing.com/")
                         .build()
                 ).execute()
@@ -1652,7 +2101,10 @@ class CxClient {
             }.getOrNull()
             val detailOtherId = detailJson?.optInt("otherId", -1)?.takeIf { it >= 0 }
             val detailIsPhoto = detailJson?.optInt("ifPhoto", 0) == 1
-            Log.e(TAG, "groupPreStuSign detail activeId=$activeId otherId=$detailOtherId ifPhoto=$detailIsPhoto")
+            // 群签详情里直接下发签到码 / 手势码（手势签到为 1~9 轨迹，如 "1478963"）
+            val detailSignCode = detailJson?.optString("signCode")
+                ?.takeUnless { it.isBlank() || it == "null" }?.trim().orEmpty()
+            Log.e(TAG, "groupPreStuSign detail activeId=$activeId otherId=$detailOtherId ifPhoto=$detailIsPhoto hasSignCode=${detailSignCode.isNotBlank()}")
 
             // 从 PC 页面里抠 chatId（后续提交要用）
             val extractedChatId = Regex("""chatId[=:"']+(\d+)""").find(html)?.groupValues?.get(1)
@@ -1678,39 +2130,8 @@ class CxClient {
                 val appHtml = runCatching {
                     client.newCall(Request.Builder().url(appUrl).build()).execute().body?.string() ?: ""
                 }.getOrDefault("")
-                Log.e(TAG, "groupPreStuSign APP activeId=$activeId CODE htmlLen=${appHtml.length}")
-                // 审计/调试用的 HTML 落盘代码已移除，避免向共享存储写入签到页面数据
-                // 搜 paramToken / _signk / _csign / locationResult 上下文
-                val keywords = listOf("paramToken", "_signk", "_csign", "locationResult", "_signt", "_cxcid", "_cxtime")
-                for (kw in keywords) {
-                    var searchFrom = 0
-                    var hitCount = 0
-                    while (true) {
-                        val kwIdx = appHtml.indexOf(kw, searchFrom)
-                        if (kwIdx < 0 || hitCount >= 3) break
-                        val ctxStart = maxOf(0, kwIdx - 200)
-                        val ctxEnd = minOf(appHtml.length, kwIdx + 300)
-                        val ctx = appHtml.substring(ctxStart, ctxEnd).replace('\n', ' ')
-                        Log.e(TAG, "APP_KW[$kw#$hitCount] $ctx")
-                        searchFrom = kwIdx + kw.length
-                        hitCount++
-                    }
-                }
-                // 搜 stuSignajax 前后 context
-                val idx = appHtml.indexOf("stuSignajax")
-                if (idx >= 0) {
-                    val before = appHtml.substring(maxOf(0, idx - 5000), idx)
-                    val after = appHtml.substring(idx, minOf(appHtml.length, idx + 2000))
-                    val chunk = 800
-                    for (ci in 0 until before.length step chunk) {
-                        val seg = before.substring(ci, minOf(ci + chunk, before.length))
-                        Log.e(TAG, "APP_BEFORE[$ci]=${seg.replace('\n',' ')}")
-                    }
-                    for (ci in 0 until after.length step chunk) {
-                        val seg = after.substring(ci, minOf(ci + chunk, after.length))
-                        Log.e(TAG, "APP_AFTER[$ci]=${seg.replace('\n',' ')}")
-                    }
-                }
+                Log.e(TAG, "groupPreStuSign APP activeId=$activeId htmlLen=${appHtml.length}")
+                // 不再打印签到页面关键词上下文，避免日志泄露响应体/参数。
                 val appSt = Regex("""id="statuscontent"[^>]*>([\s\S]*?)<\/h1>""").find(appHtml)?.groupValues?.get(1)
                     ?.replace(Regex("<[^>]+>"), "")?.replace(Regex("\\s+"), " ")?.trim()
                 val appHas = appHtml.contains("stuSignajax")
@@ -1721,10 +2142,10 @@ class CxClient {
                 val effType = detailOtherId ?: appType
                 val effPhoto = if (detailOtherId != null) detailIsPhoto else appPhoto
                 val effLocation = if (detailOtherId != null) detailOtherId == 4 else appLocation
-                Log.e(TAG, "groupPreStuSign APP result: status=$appSt canSubmit=$appHas type=$effType isPhoto=$effPhoto isLocation=$effLocation extractedChatId=$extractedChatId")
+                Log.e(TAG, "groupPreStuSign APP result: canSubmit=$appHas type=$effType isPhoto=$effPhoto isLocation=$effLocation")
                 return@withContext GroupPreResult(
                     statusContent = appSt, canSubmit = appHas, type = effType, isPhoto = effPhoto,
-                    isLocation = effLocation, extractedChatId = extractedChatId
+                    isLocation = effLocation, extractedChatId = extractedChatId, signCode = detailSignCode
                 )
             }
 
@@ -1733,7 +2154,7 @@ class CxClient {
             val effLocation = if (detailOtherId != null) detailOtherId == 4 else isLocation
             GroupPreResult(
                 statusContent = st, canSubmit = hasSubmit, type = effType, isPhoto = effPhoto,
-                isLocation = effLocation, extractedChatId = extractedChatId
+                isLocation = effLocation, extractedChatId = extractedChatId, signCode = detailSignCode
             )
         }
 
@@ -1741,6 +2162,7 @@ class CxClient {
      * 群聊签到提交：按 Hangee 参考项目。
      * - 位置签到（有 location）：GET /sign/stuSignajax，简单 query 参数，**不传 locationResult/signToken**
      * - 拍照签到（有 objectId）：POST form，带 photoResult JSON
+     * - 手势 / 签到码（有 signCode）：按官方群签 App 页协议 POST /sign/stuSignajax，query 带 signCode，body 带 locationResult
      * - 普通签到：GET query，latitude=-1 longitude=-1
      */
     suspend fun groupSubmit(
@@ -1748,22 +2170,62 @@ class CxClient {
         location: SignLocation? = null,
         objectId: String? = null,
         photoResult: String? = null,
-        fid: String = "0"
+        fid: String = "0",
+        signCode: String? = null
     ): SignResult = withContext(Dispatchers.IO) {
         val normalized = location?.let { loc ->
             runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
                 .getOrElse { throw SignException(SignResult.NEED_LOCATION, it.message ?: "经纬度格式不正确") }
         }
+        // R12：每次提交前对经纬度小数第 5、6 位随机偏移（误差 ≤10 米）
+        val submitted = normalized?.let { LocationJitter.jitter(it) }
 
         val url = "https://mobilelearn.chaoxing.com/sign/stuSignajax"
 
         // 拍照签到：POST form（Hangee signPhotoGroup 模式）
+        // 群聊“拍照+位置”签到同时携带位置字段与 locationResult 鉴权（与纯位置签到字段一致）
         if (objectId != null) {
+            if (submitted != null) {
+                val ua = appUa()
+                val auth = ensureLocationAuth()
+                if (auth == null) {
+                    Log.e(TAG, "groupSubmit PHOTO+LOCATION: 位置鉴权信息获取失败，locationResult 将不携带 signConfig")
+                }
+                val locationResult = buildLocationResult(submitted, auth)
+                val referer = ("https://mobilelearn.chaoxing.com/sign/preStuSign" +
+                    "?activeId=$activeId&code=&uid=$uid&courseId=null&classId=0&general=0" +
+                    "&chatId=${java.net.URLEncoder.encode(chatId, "UTF-8")}&appType=0&atype=null&sys=0")
+                val formBuilder = FormBody.Builder()
+                    .add("address", submitted.text)
+                    .add("activeId", activeId)
+                    .add("uid", uid)
+                    .add("clientip", "")
+                    .add("useragent", ua)
+                    .add("latitude", submitted.latitude)
+                    .add("longitude", submitted.longitude)
+                    .add("fid", fid.ifBlank { "0" })
+                    .add("ifTiJiao", "1")
+                    .add("locationResult", locationResult)
+                    .add("objectId", objectId)
+                if (chatId.isNotBlank()) formBuilder.add("chatId", chatId)
+                if (photoResult != null) formBuilder.add("photoResult", photoResult)
+                val form = formBuilder.build()
+                Log.d(TAG, "groupSubmit PHOTO+LOCATION activeId=$activeId auth=${auth != null}")
+                val body = client.newCall(
+                    Request.Builder()
+                        .url(url)
+                        .header("User-Agent", ua)
+                        .header("Referer", referer)
+                        .post(form)
+                        .build()
+                ).execute().body?.string() ?: ""
+                return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
+            }
             val formBuilder = FormBody.Builder()
                 .add("activeId", activeId)
                 .add("uid", uid)
                 .add("clientip", "")
-                .add("useragent", CxHttpClient.UA)
+                .add("useragent", webUa())
                 .add("latitude", "-1")
                 .add("longitude", "-1")
                 .add("fid", "0")
@@ -1771,39 +2233,39 @@ class CxClient {
             if (chatId.isNotBlank()) formBuilder.add("chatId", chatId)
             if (photoResult != null) formBuilder.add("photoResult", photoResult)
             val form = formBuilder.build()
-            Log.e(TAG, "groupSubmit PHOTO activeId=$activeId objectId=$objectId")
+            Log.d(TAG, "groupSubmit PHOTO activeId=$activeId")
             val body = client.newCall(
                 Request.Builder().url(url).post(form).build()
             ).execute().body?.string() ?: ""
-            Log.e(TAG, "groupSubmit PHOTO BODY=[$body]")
-            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else SignResult.fromRaw(body)
+            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
         }
 
         // 位置签到：新版群签页面同样要求 POST + locationResult 签名鉴权，
         // 字段与官方 /sign/preStuSign 页面一致（不传 deviceCode，否则服务端会返回 false）。
-        if (normalized != null) {
+        if (submitted != null) {
             val ua = appUa()
             val auth = ensureLocationAuth()
             if (auth == null) {
                 Log.e(TAG, "groupSubmit LOCATION: 位置鉴权信息获取失败，locationResult 将不携带 signConfig")
             }
-            val locationResult = buildLocationResult(normalized, auth)
+            val locationResult = buildLocationResult(submitted, auth)
             val referer = ("https://mobilelearn.chaoxing.com/sign/preStuSign" +
                 "?activeId=$activeId&code=&uid=$uid&courseId=null&classId=0&general=0" +
                 "&chatId=${java.net.URLEncoder.encode(chatId, "UTF-8")}&appType=0&atype=null&sys=0")
             val form = FormBody.Builder()
-                .add("address", normalized.text)
+                .add("address", submitted.text)
                 .add("activeId", activeId)
                 .add("uid", uid)
                 .add("clientip", "")
                 .add("useragent", ua)
-                .add("latitude", normalized.latitude)
-                .add("longitude", normalized.longitude)
+                .add("latitude", submitted.latitude)
+                .add("longitude", submitted.longitude)
                 .add("fid", fid.ifBlank { "0" })
                 .add("ifTiJiao", "1")
                 .add("locationResult", locationResult)
                 .build()
-            Log.e(TAG, "groupSubmit LOCATION POST activeId=$activeId lat=${normalized.latitude} lng=${normalized.longitude} auth=${auth != null}")
+            // R14：日志不再输出精确经纬度
+            Log.d(TAG, "groupSubmit LOCATION POST activeId=$activeId auth=${auth != null}")
             val body = client.newCall(
                 Request.Builder()
                     .url(url)
@@ -1812,8 +2274,39 @@ class CxClient {
                     .post(form)
                     .build()
             ).execute().body?.string() ?: ""
-            Log.e(TAG, "groupSubmit LOCATION POST BODY=[$body]")
-            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else SignResult.fromRaw(body)
+            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
+        }
+
+        // 手势 / 签到码：官方群签 App 页面（preStuSign）提交到 /sign/stuSignajax：
+        // query 带 activeId / uid / clientip / useragent / latitude / longitude / fid / signCode / location / address，
+        // 表单 body 带 locationResult（未要求定位时为空）。不携带 signCode 会被服务端判为“签到码或手势码错误”。
+        if (!signCode.isNullOrBlank()) {
+            val code = signCode.trim()
+            val ua = appUa()
+            val query = buildString {
+                append("activeId=").append(java.net.URLEncoder.encode(activeId, "UTF-8"))
+                append("&uid=").append(java.net.URLEncoder.encode(uid, "UTF-8"))
+                append("&clientip=")
+                append("&useragent=").append(java.net.URLEncoder.encode(ua, "UTF-8"))
+                append("&latitude=-1&longitude=-1")
+                append("&fid=").append(java.net.URLEncoder.encode(fid.ifBlank { "0" }, "UTF-8"))
+                append("&signCode=").append(java.net.URLEncoder.encode(code, "UTF-8"))
+                append("&location=&address=")
+                if (chatId.isNotBlank()) {
+                    append("&chatId=").append(java.net.URLEncoder.encode(chatId, "UTF-8"))
+                }
+            }
+            val form = FormBody.Builder().add("locationResult", "").build()
+            Log.d(TAG, "groupSubmit CODE POST activeId=$activeId codeLen=${code.length}")
+            val body = client.newCall(
+                Request.Builder()
+                    .url("$url?$query")
+                    .header("User-Agent", ua)
+                    .header("Referer", "https://mobilelearn.chaoxing.com/sign/preStuSign?activeId=$activeId")
+                    .post(form)
+                    .build()
+            ).execute().body?.string() ?: ""
+            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
         }
 
         // 普通签到：GET query
@@ -1828,12 +2321,11 @@ class CxClient {
             "appType" to "15",
         )
         val fullUrl = if (chatId.isNotBlank()) "$url?$query&chatId=${java.net.URLEncoder.encode(chatId, "UTF-8")}" else "$url?$query"
-        Log.e(TAG, "groupSubmit NORMAL GET activeId=$activeId")
+        Log.d(TAG, "groupSubmit NORMAL GET activeId=$activeId")
         val body = client.newCall(
             Request.Builder().url(fullUrl).build()
         ).execute().body?.string() ?: ""
-        Log.e(TAG, "groupSubmit NORMAL BODY=[$body]")
-        if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else SignResult.fromRaw(body)
+        if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
     }
 
     // ---------- 云盘（拍照签到上传） ----------
@@ -1851,27 +2343,82 @@ class CxClient {
     /** 诊断：查云盘根目录有没有叫 0.jpg/0.png 的文件，以及它的 objectId */
     suspend fun findSignPhotoObjectId(token: PanToken, puid: String): String? = withContext(Dispatchers.IO) {
         val url = "https://pan-yz.chaoxing.com/api/getMyDirAndFiles?puid=$puid&fldid=&page=1&size=100&addrec=0&showCollect=1&_token=${token.token}"
-        Log.e(TAG, "listPan url=$url")
+        // R14：日志不再输出带 _token 的完整 URL 与响应正文
+        Log.d(TAG, "listPan request")
         val resp = client.newCall(Request.Builder().url(url).build()).execute()
         val body = resp.body?.string() ?: "{}"
-        Log.e(TAG, "listPan CODE=${resp.code} BODY=${body.take(500)}")
+        Log.d(TAG, "listPan CODE=${resp.code} len=${body.length}")
         val j = JSONObject(body)
         val data = j.optJSONArray("data") ?: return@withContext null
         for (i in 0 until data.length()) {
             val f = data.getJSONObject(i)
             val name = f.optString("name")
             val oid = f.optString("objectId").ifBlank { f.optString("objectid") }
-            Log.e(TAG, "listPan file[$i]: name=$name objectId=$oid")
+            Log.e(TAG, "listPan file[$i]: nameLen=${name.length} objectIdLen=${oid.length}")
             if (name == "0.jpg" || name == "0.png") {
-                Log.e(TAG, "listPan FOUND sign photo! name=$name objectId=$oid")
+                Log.e(TAG, "listPan FOUND sign photo! nameLen=${name.length}")
                 return@withContext oid
             }
         }
         null
     }
 
+    /**
+     * 上传前检查云盘限额（与学习通网页云盘 pan_page.html 的 opt/getLimitFlow 字段一致）：
+     * - uploadFlag=false：云盘当前禁止上传；
+     * - filesize：允许的最大单文件字节数（未实名认证账号返回 0），file 超过即拦截；
+     * - limitmsg：拒绝时的提示文案。
+     * 查询本身失败（网络/非 JSON/非 200）时不阻断，继续走正常上传由服务端裁决。
+     */
+    private suspend fun preflightPanUploadLimit(token: PanToken, sizeBytes: Long) {
+        val limitJson = try {
+            val url = "https://pan-yz.chaoxing.com/opt/getLimitFlow?_token=" +
+                java.net.URLEncoder.encode(token.token, "UTF-8")
+            client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return
+                val body = resp.body?.string().orEmpty()
+                JSONObject(body)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RiskGuardPausedException) {
+            throw e
+        } catch (_: Exception) {
+            // 查询本身失败（网络/非 JSON/非 200）时不阻断，继续走正常上传由服务端裁决。
+            return
+        }
+        if (!limitJson.optBoolean("uploadFlag", true)) {
+            val msg = limitJson.optString("limitmsg").orEmpty().trim()
+            // 保持与文件超限一致的受限异常语义，让调用方走已保存照片凭证兜底；无旧凭证时再展示该提示。
+            throw PanUploadBlockedException(msg.ifBlank { "云盘当前限制上传，请稍后再试" })
+        }
+        val limit = limitJson.optLong("filesize", -1L)
+        if (limit < 0L) return
+        if (sizeBytes > limit) {
+            val msg = limitJson.optString("limitmsg").orEmpty()
+            if (limit == 0L || msg.contains("实名") || msg.contains("大小或数量")) {
+                throw PanUploadBlockedException(panBlockedMessage())
+            }
+            throw SignException(
+                SignResult.UNKNOWN,
+                msg.ifBlank { "照片大小超出云盘单文件限制（上限 ${limit / 1024L} KB）" }
+            )
+        }
+    }
+
     suspend fun uploadToPan(token: PanToken, puid: String, file: File, filename: String): String =
         withContext(Dispatchers.IO) {
+            val length = file.length()
+            if (!file.exists() || length <= 0L) {
+                throw SignException(SignResult.UNKNOWN, "待上传照片文件不存在或为空，请重新选择照片")
+            }
+            if (length > MAX_SIGN_PHOTO_UPLOAD_BYTES) {
+                throw SignException(
+                    SignResult.UNKNOWN,
+                    "照片文件过大（${length / 1024L} KB，上限 ${MAX_SIGN_PHOTO_UPLOAD_BYTES / 1024L / 1024L} MB），请重新选择照片"
+                )
+            }
+            preflightPanUploadLimit(token, length)
             val mediaType = when (filename.substringAfterLast('.', "jpg").lowercase()) {
                 "png" -> "image/png"
                 "webp" -> "image/webp"
@@ -1885,20 +2432,41 @@ class CxClient {
                 .addFormDataPart("file", filename, reqBody)
                 .build()
             val url = "https://pan-yz.chaoxing.com/upload?_from=mobilelearn"
-            Log.e(TAG, "uploadToPan url=$url puid=$puid filename=$filename")
-            val resp = client.newCall(
-                Request.Builder()
-                    .url(url)
-                    .post(multipart)
-                    .build()
-            ).execute()
-            val body = resp.body?.string() ?: "{}"
-            Log.e(TAG, "uploadToPan CODE=${resp.code} BODY=$body")
-            val j = JSONObject(body)
-            if (!j.optBoolean("result")) {
-                throw SignException(SignResult.UNKNOWN, j.optString("msg", "云盘上传失败"))
+            Log.d(TAG, "uploadToPan request size=$length")
+            // 上传 POST 非幂等：不能对 IOException 盲目重试，否则“服务端已接收但响应超时”会生成重复云盘文件。
+            // 单次尝试；网络/响应异常直接失败，由用户或下一次任务重新发起。
+            val body: String = try {
+                client.newCall(
+                    Request.Builder()
+                        .url(url)
+                        .post(multipart)
+                        .build()
+                ).execute().use { resp ->
+                    Log.d(TAG, "uploadToPan CODE=${resp.code}")
+                    if (!resp.isSuccessful) {
+                        throw SignException(SignResult.UNKNOWN, "云盘上传失败（HTTP ${resp.code}）")
+                    }
+                    resp.body?.string() ?: "{}"
+                }
+            } catch (e: SignException) {
+                throw e
+            } catch (e: RiskGuardPausedException) {
+                // 必须原样抛出，不能被下面的 IOException/Exception 分支包装成普通失败。
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw SignException(SignResult.UNKNOWN, "云盘上传失败：${CxHttpClient.describeError(e)}")
             }
-            j.optString("objectId")
+            val j = runCatching { JSONObject(body) }.getOrNull()
+                ?: throw SignException(SignResult.UNKNOWN, "云盘上传失败：返回内容异常")
+            if (!j.optBoolean("result")) {
+                if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
+                throw SignException(SignResult.UNKNOWN, panJsonMessage(j).ifBlank { "云盘上传失败" })
+            }
+            j.optString("objectId").takeUnless { it == "null" }.orEmpty().ifBlank {
+                throw SignException(SignResult.UNKNOWN, "云盘上传失败：未返回文件凭证")
+            }
         }
 
     // ---------- 统一分发 ----------
@@ -1913,14 +2481,29 @@ class CxClient {
         val signCode: String? = null,
         val qrEnc: String? = null,
         val qrCode: String? = null,
-        val faceObjectId: String? = null,
         val courseId: String = "",
-        val classId: String = ""
+        val classId: String = "",
+        /** true 表示来自用户手动点击签到（非自动任务），用于 RequestPacer 的按账号短时加速。 */
+        val manual: Boolean = false
     )
 
     /** 课程签到统一入口：自动分发到对应类型 */
     suspend fun handleCourseSign(ctx: SignContext): SignResult {
-        Log.e(TAG, "handleCourseSign ctx: fid=${ctx.fid} uid=${ctx.uid} courseId=${ctx.courseId} classId=${ctx.classId} ifPhoto=${ctx.activity.ifPhoto} otherId=${ctx.activity.otherId} objectId=${ctx.objectId}")
+        val key = effectiveAccountKey()
+        val isQr = ctx.activity.otherId == 2
+        if (ctx.manual) RequestPacer.beginManualWindow(key)
+        // 二维码有效期很短：整个二维码签到流程开启短时加速窗口（请求间隔 200~350ms，拟人等待 200~300ms）
+        if (isQr) RequestPacer.beginFastWindow(key)
+        return try {
+            handleCourseSignInternal(ctx)
+        } finally {
+            if (isQr) RequestPacer.endFastWindow(key)
+            if (ctx.manual) RequestPacer.endManualWindow(key)
+        }
+    }
+
+    private suspend fun handleCourseSignInternal(ctx: SignContext): SignResult {
+        Log.d(TAG, "handleCourseSign ctx: ifPhoto=${ctx.activity.ifPhoto} otherId=${ctx.activity.otherId}")
         // 预签到是所有类型的前置，签到页状态非空说明已签到/已结束/不可签，不能继续提交
         val classId = ctx.classId.ifBlank { "0" }
         var qrEncValue = if (ctx.activity.otherId == 2) {
@@ -1939,14 +2522,16 @@ class CxClient {
                 if (fresh.signCode.isNotBlank()) qrCodeValue = fresh.signCode
             }
         }
+        // 官方流程顺序：先加载/预签到签到页，再用扫码得到的 msg(Code) 调 signDetail 建立本次扫码环境，最后提交 stuSignajax
         // 动态二维码预签到必须带回与本次提交一致的 enc/Code，否则页面 rcode 为 null 会被服务端拒绝
         val qrRcode = if (ctx.activity.otherId == 2 && ctx.activity.ifRefreshEwm == 1 && qrEncValue != null) {
             "SIGNIN:aid=${ctx.activity.id}&source=15&Code=${qrCodeValue.orEmpty()}&enc=$qrEncValue"
         } else null
         val status = preSign(ctx.courseId, classId, ctx.activity, ctx.uid, rcode = qrRcode)
         if (!status.isNullOrBlank()) {
-            val parsed = SignResult.fromRaw(status)
-            Log.e(TAG, "handleCourseSign preSign status=[$status] parsed=$parsed")
+            // 预签到页状态不是一次提交结果，不计入应急模式的“两次失败”计数
+            val parsed = parseSignResult(status, submission = false)
+            Log.d(TAG, "handleCourseSign preSign parsed=$parsed")
             val isExplicitExpired = parsed == SignResult.EXPIRED || parsed == SignResult.NO_ENTRY ||
                 status.contains("结束") || status.contains("过期") || status.contains("截止")
             // 拍照签到页在未上传照片前可能返回“请先拍照/请上传照片”之类的提示，这不是已签到或已结束，需继续提交照片
@@ -1956,19 +2541,22 @@ class CxClient {
                 return when {
                     parsed == SignResult.SUCCESS || parsed == SignResult.ALREADY -> SignResult.ALREADY
                     isExplicitExpired -> SignResult.EXPIRED
-                    parsed == SignResult.AUTH_FAILED || parsed == SignResult.LIMITING || parsed == SignResult.NEED_VALIDATE -> parsed
+                    parsed == SignResult.AUTH_FAILED || parsed == SignResult.LIMITING ||
+                        parsed == SignResult.FREQUENCY_LIMIT || parsed == SignResult.VERSION_GATE ||
+                        parsed == SignResult.ENVIRONMENT_ERROR || parsed == SignResult.NEED_VALIDATE -> parsed
                     parsed != SignResult.UNKNOWN -> parsed
                     else -> SignResult.NO_ENTRY
                 }
             }
         }
 
-        // 活动声明 ifNeedVCode=1 时先自动解一次滑块验证码，提交时直接带上 validate，避免二次提交
-        val preValidate: String? = if (ctx.activity.ifNeedVCode == 1) {
-            runCatching { solveCaptcha() }
-                .onFailure { Log.e(TAG, "预取滑块验证码失败: ${it.message}") }
-                .getOrNull()
-        } else null
+        // 与官方 H5 顺序保持一致：preSign 页面加载完成后再调用带 msg 的 signDetail 建立扫码环境
+        if (ctx.activity.otherId == 2 && !qrCodeValue.isNullOrBlank()) {
+            confirmQrScanEnv(ctx.activity.id, qrCodeValue!!)
+        }
+
+        // 验证码不预取：官方流程是先提交，由服务端返回 validate_<enc2> 后再完成滑块并带 enc2+validate 重提
+        val preValidate: String? = null
 
         suspend fun retryWithCaptcha(first: suspend (String?) -> SignResult): SignResult {
             var r = first(preValidate)
@@ -1983,11 +2571,11 @@ class CxClient {
             return r
         }
 
-        // 延迟准备无照片人脸凭证；若详情未声明人脸但服务端返回 [face]，自动补一次带人脸凭证的重试
+        // 延迟准备人脸凭证；若详情未声明人脸但服务端返回 [face]，自动补一次带人脸凭证的重试
         var preparedFace: FaceSignInfo? = null
         suspend fun <T> withFaceRetry(call: suspend (FaceSignInfo?) -> T, needsFace: (T) -> Boolean): T {
             var face = preparedFace ?: if (ctx.activity.openCheckFaceFlag == 1) {
-                prepareFaceSign(ctx).also { preparedFace = it }
+                prepareFaceCredential(ctx.activity.id, ctx.uid).also { preparedFace = it }
             } else null
             try {
                 val r = call(face)
@@ -1995,8 +2583,7 @@ class CxClient {
             } catch (e: SignException) {
                 if (face != null || e.result != SignResult.NEED_FACE) throw e
             }
-            face = prepareFaceSign(ctx.copy(activity = ctx.activity.copy(openCheckFaceFlag = 1)))
-                .also { preparedFace = it }
+            face = prepareFaceCredential(ctx.activity.id, ctx.uid).also { preparedFace = it }
             return call(face)
         }
 
@@ -2130,6 +2717,26 @@ class CxClient {
     }
 }
 
+/** 学习通云盘上传被服务端拒绝（账号未实名认证 / 未实名上传额度用尽）。 */
+class PanUploadBlockedException(message: String) : Exception(message)
+
+private fun panJsonMessage(j: JSONObject): String =
+    sequenceOf("msg", "message", "errorMsg", "error")
+        .map { j.optString(it) }
+        .firstOrNull { it.isNotBlank() && it != "null" && it != "false" }
+        .orEmpty()
+
+private fun isPanUploadBlocked(j: JSONObject): Boolean {
+    val code = j.optInt("code")
+    val newCode = j.optInt("newCode")
+    val msg = panJsonMessage(j)
+    return code == -17 || newCode == 200020 || msg.contains("实名") || msg.contains("大小或数量")
+}
+
+private fun panBlockedMessage(): String =
+    "学习通账号未完成实名认证，云盘拒绝上传（已上传文件总大小或数量超过限制）。" +
+        "请打开学习通 →「我」→「云盘」按提示完成实名认证后再试；认证前可继续用已保存的照片凭证签到。"
+
 data class PanToken(val token: String, val puid: String)
 
 data class GroupPreResult(
@@ -2138,7 +2745,9 @@ data class GroupPreResult(
     val type: Int,
     val isPhoto: Boolean,
     val isLocation: Boolean = false,
-    val extractedChatId: String? = null
+    val extractedChatId: String? = null,
+    /** 群签详情接口下发的签到码 / 手势轨迹（可能为空，需要用户手绘或输入） */
+    val signCode: String = ""
 )
 
 /**

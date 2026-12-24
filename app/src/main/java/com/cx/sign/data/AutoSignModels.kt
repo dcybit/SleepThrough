@@ -44,19 +44,21 @@ data class SignOutPolicy(
     val autoLocation: Boolean = true,
     val autoPhoto: Boolean = true,
     /** 签退成功后自动关闭本时间段的签退策略（下一时间段自动恢复） */
-    val closeOnSuccess: Boolean = false,
+    val closeOnSuccess: Boolean = true,
     // 签退位置签到地点（留空时回退对应课程签到地点）
     val locLat: String = "",
     val locLng: String = "",
     val locText: String = "",
-    // 签退拍照签到照片（留空时回退对应课程签到照片 / 已注册人脸照片）
+    // 签退拍照签到照片（留空时回退对应课程签到照片）
     val photoObjectId: String = "",
     val photoLocalPath: String = "",
     // 可选的补充签退时间段（可为空；不为空时每条都必须有有效日期且不能重叠）
     val windows: List<SignOutWindow> = emptyList()
 ) {
     val hasLocation: Boolean get() = locLat.isNotBlank() && locLng.isNotBlank()
-    val hasPhoto: Boolean get() = photoObjectId.isNotBlank()
+    // 分享导入的照片会先清空 objectId、仅保留本地原图路径，等首次自动签到时再上传换新凭证；
+    // 因此只要 objectId 或本地路径任一存在，就视为本层已配置独立照片（避免继承逻辑忽略导入的签退照片）。
+    val hasPhoto: Boolean get() = photoObjectId.isNotBlank() || photoLocalPath.isNotBlank()
 
     fun normalized(): SignOutPolicy = copy(
         intervalSec = intervalSec.coerceIn(AutoSignConfig.MIN_INTERVAL_SEC, AutoSignConfig.MAX_INTERVAL_SEC),
@@ -126,7 +128,7 @@ data class CourseSignSettings(
     // 二维码/签到码/手势签到被教师添加指定地点时，使用独立指定地点自动提交
     val autoDesignatedLocation: Boolean = true,
     // 检测到签到成功后，只停止当前时间段的课程签到刷新（下一时间段恢复）
-    val stopOnSuccess: Boolean = false,
+    val stopOnSuccess: Boolean = true,
     // 本套设置的普通位置签到地点（留空时回退默认地点）
     val locLat: String = "",
     val locLng: String = "",
@@ -143,7 +145,8 @@ data class CourseSignSettings(
 ) {
     val hasLocation: Boolean get() = locLat.isNotBlank() && locLng.isNotBlank()
     val hasSpecLocation: Boolean get() = specLocLat.isNotBlank() && specLocLng.isNotBlank()
-    val hasPhoto: Boolean get() = photoObjectId.isNotBlank()
+    // 同 SignOutPolicy：仅剩本地路径（分享导入待首次上传）也视为已配置独立照片，保证继承路径不丢。
+    val hasPhoto: Boolean get() = photoObjectId.isNotBlank() || photoLocalPath.isNotBlank()
 
     fun normalized(): CourseSignSettings = copy(
         intervalSec = intervalSec.coerceIn(AutoSignConfig.MIN_INTERVAL_SEC, AutoSignConfig.MAX_INTERVAL_SEC),
@@ -194,21 +197,22 @@ data class GroupSignSettings(
     // 处理方式开关
     val autoNormal: Boolean = true,
     val autoLocation: Boolean = true,
-    val autoPhoto: Boolean = false,
+    val autoPhoto: Boolean = true,
     // 课程群里的签到卡片（courseInfo 非空）也交给课程签到流程处理
     val autoCourseCard: Boolean = false,
     // 群签成功后只停止当前时间段的群聊签到刷新（下一时间段恢复）
-    val stopOnSuccess: Boolean = false,
+    val stopOnSuccess: Boolean = true,
     // 群位置签到地点（留空回退默认群地点 / 课程位置签到地点）
     val locLat: String = "",
     val locLng: String = "",
     val locText: String = "",
-    // 拍照群签照片 objectId 与本地预览图路径（运行时留空回退已注册人脸照片）
+    // 拍照群签照片 objectId 与本地预览图路径
     val photoObjectId: String = "",
     val photoLocalPath: String = ""
 ) {
     val hasLocation: Boolean get() = locLat.isNotBlank() && locLng.isNotBlank()
-    val hasPhoto: Boolean get() = photoObjectId.isNotBlank()
+    // 同 CourseSignSettings：分享导入的群聊照片暂存为本地路径，待首次自动签到上传后再写回 objectId。
+    val hasPhoto: Boolean get() = photoObjectId.isNotBlank() || photoLocalPath.isNotBlank()
 
     fun normalized(): GroupSignSettings = copy(
         intervalSec = intervalSec.coerceIn(AutoSignConfig.MIN_INTERVAL_SEC, AutoSignConfig.MAX_INTERVAL_SEC),
@@ -309,7 +313,7 @@ data class AutoSignConfig(
         return courseLocationFor(slot)
     }
 
-    /** 课程签退拍照签到照片：签退策略独立照片 > 课程签到照片（最终由调用方回退已注册人脸照片）。 */
+    /** 课程签退拍照签到照片：签退策略独立照片 > 课程签到照片。 */
     fun signOutPhotoFor(slot: AutoSignSlot?): String {
         val sp = signOutPolicyFor(slot)
         if (sp.hasPhoto) return sp.photoObjectId
@@ -367,7 +371,7 @@ data class AutoSignConfig(
         return gs.chatIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     }
 
-    /** 课程拍照签到照片：本时间段照片 > 默认课程照片（最终由调用方回退已注册人脸照片）。 */
+    /** 课程拍照签到照片：本时间段照片 > 默认课程照片。 */
     fun coursePhotoFor(slot: AutoSignSlot?): String {
         val cs = courseSettingsFor(slot)
         if (cs.hasPhoto) return cs.photoObjectId
@@ -381,7 +385,7 @@ data class AutoSignConfig(
         return defaultCourse.photoLocalPath
     }
 
-    /** 群聊拍照签到照片：本时间段照片 > 默认群聊照片（最终由调用方回退已注册人脸照片）。 */
+    /** 群聊拍照签到照片：本时间段照片 > 默认群聊照片。 */
     fun groupPhotoFor(slot: AutoSignSlot?): String {
         val gs = groupSettingsFor(slot)
         if (gs.hasPhoto) return gs.photoObjectId
@@ -394,6 +398,33 @@ data class AutoSignConfig(
         if (gs.hasPhoto && gs.photoLocalPath.isNotBlank()) return gs.photoLocalPath
         return defaultGroup.photoLocalPath
     }
+
+    /**
+     * 已保存的课程签到照片凭证（objectId 与本地预览路径），用于云盘上传被拒时回退复用。
+     * 优先默认课程照片与签退照片，其次最近的时间段照片。
+     */
+    fun availableCoursePhotoCredential(): Pair<String, String> {
+        val list = mutableListOf<Pair<String, String>>()
+        list += defaultCourse.photoObjectId to defaultCourse.photoLocalPath
+        defaultCourse.signOutPolicy.let { list += it.photoObjectId to it.photoLocalPath }
+        slots.asReversed().forEach { slot ->
+            slot.courseSettings?.let { cs ->
+                list += cs.photoObjectId to cs.photoLocalPath
+                list += cs.signOutPolicy.photoObjectId to cs.signOutPolicy.photoLocalPath
+            }
+        }
+        return list.firstOrNull { it.first.isNotBlank() } ?: ("" to "")
+    }
+
+    /** 已保存的群聊签到照片凭证（objectId 与本地预览路径），用于云盘上传被拒时回退复用。 */
+    fun availableGroupPhotoCredential(): Pair<String, String> {
+        val list = mutableListOf<Pair<String, String>>()
+        list += defaultGroup.photoObjectId to defaultGroup.photoLocalPath
+        slots.asReversed().forEach { slot ->
+            slot.groupSettings?.let { gs -> list += gs.photoObjectId to gs.photoLocalPath }
+        }
+        return list.firstOrNull { it.first.isNotBlank() } ?: ("" to "")
+    }
 }
 
 data class AutoSignStartCheck(
@@ -405,7 +436,7 @@ data class AutoSignStartCheck(
  * 开启自动签到前的校验：阻断性错误（缺少必要地点 / 群聊范围）与提醒（未配置照片，运行时该类签到会记为需手动）。
  * 每个时间段使用其生效设置（独立设置或默认）检查。
  */
-fun validateAutoSignStart(config: AutoSignConfig, faceObjectId: String): AutoSignStartCheck {
+fun validateAutoSignStart(config: AutoSignConfig): AutoSignStartCheck {
     val cfg = config.normalized()
     val enabledSlots = cfg.slots.filter { it.courseActive || it.groupActive }
     if (enabledSlots.isEmpty()) {
@@ -438,10 +469,10 @@ fun validateAutoSignStart(config: AutoSignConfig, faceObjectId: String): AutoSig
                     return AutoSignStartCheck(error = "时间段 $label 未设置有效的签退位置签到地点，请在签退策略或课程位置签到地点中设置")
                 }
             }
-            if (cs.autoPhoto && cfg.coursePhotoFor(slot).isBlank() && faceObjectId.isBlank()) {
+            if (cs.autoPhoto && cfg.coursePhotoFor(slot).isBlank() && cfg.coursePhotoPathFor(slot).isBlank()) {
                 warning = "未配置照片的课程拍照签到将需手动处理"
             }
-            if (cs.signOutPolicy.autoPhoto && cfg.signOutPhotoFor(slot).isBlank() && faceObjectId.isBlank()) {
+            if (cs.signOutPolicy.autoPhoto && cfg.signOutPhotoFor(slot).isBlank() && cfg.signOutPhotoPathFor(slot).isBlank()) {
                 warning = "未配置照片的课程签退拍照签到将需手动处理"
             }
         }
@@ -456,7 +487,7 @@ fun validateAutoSignStart(config: AutoSignConfig, faceObjectId: String): AutoSig
                     return AutoSignStartCheck(error = "时间段 $label 未设置有效的群位置签到地点，请在时间段设置或默认设置中设置")
                 }
             }
-            if (gs.autoPhoto && cfg.groupPhotoFor(slot).isBlank() && faceObjectId.isBlank()) {
+            if (gs.autoPhoto && cfg.groupPhotoFor(slot).isBlank() && cfg.groupPhotoPathFor(slot).isBlank()) {
                 warning = "未配置照片的群聊拍照签到将需手动处理"
             }
         }

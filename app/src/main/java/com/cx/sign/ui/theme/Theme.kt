@@ -29,6 +29,12 @@ object CxColors {
     val OnAccent = Color(0xFF061322)
     val AccentSoft = Color(0xFF12233A)
     val Scrim = Color(0xB3000000)
+
+    // 禁用态：中性灰，确保校验不通过 / 报错阻塞时按钮明显灰掉
+    val DisabledSurface = Color(0xFF474C54)
+    val DisabledSurfaceAlt = Color(0xFF2E3238)
+    val DisabledBorder = Color(0xFF4B5058)
+    val DisabledContent = Color(0xFFA4A9B2)
 }
 
 /** 语义色：红=错误失败，绿=成功，蓝青系=信息/类型，琥珀橙=警示。 */
@@ -44,13 +50,14 @@ object SignColors {
     val Rose = Color(0xFFFB7185)
     val Orange = Color(0xFFFB923C)
 
-    /** 签到类型配色：0普通 2二维码 3手势 4位置 5签到码 */
+    /** 签到类型配色：0普通 2二维码 3手势 4位置 5签到码 6拍照 */
     fun typeColor(type: Int): Color = when (type) {
         0 -> Info
         2 -> Cyan
         3 -> Purple
         4 -> Teal
         5 -> Warning
+        6 -> Rose
         else -> Accent
     }
 
@@ -60,6 +67,7 @@ object SignColors {
         3 -> "手势签到"
         4 -> "位置签到"
         5 -> "签到码签到"
+        6 -> "拍照签到"
         else -> "其他签到"
     }
 

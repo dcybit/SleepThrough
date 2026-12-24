@@ -4,11 +4,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * 自动签到的运行状态（实时展示用）。
+ * 自动签到的运行状态（多账号实时展示用）。
  *
- * 运行详情只保存在进程内存中；服务是否应保持开启由 RefreshService 持久化标记控制：
+ * 每个启用自动签到的账号都有独立的 Status，以账号 phone 为键保存在进程内存中；
+ * 服务是否应保持开启由 RefreshService 持久化标记与 SettingsStore 中按账号的启用集合共同控制：
  * - 开启后若被系统回收，服务通过 START_STICKY / 打开应用时自动恢复；
- * - 用户手动清理后台或点击关闭会清除标记，自动签到立即失效且不会自动恢复。
+ * - 用户手动清理后台或点击关闭会清除启用标记，自动签到立即失效且不会自动恢复。
  */
 object AutoSignRuntime {
     data class Status(
@@ -34,25 +35,39 @@ object AutoSignRuntime {
         val signOutClosed: Boolean = false
     )
 
-    private val _status = MutableStateFlow(Status())
-    val status: StateFlow<Status> = _status
+    private val _statuses = MutableStateFlow<Map<String, Status>>(emptyMap())
+    val statuses: StateFlow<Map<String, Status>> = _statuses
 
-    fun update(transform: (Status) -> Status) {
-        _status.value = transform(_status.value)
+    fun statusFor(phone: String): Status = _statuses.value[phone] ?: Status()
+
+    fun anyRunning(): Boolean = _statuses.value.values.any { it.running }
+
+    @Synchronized
+    fun update(phone: String, transform: (Status) -> Status) {
+        if (phone.isBlank()) return
+        val current = _statuses.value[phone] ?: Status(
+            running = true,
+            startedAtMs = System.currentTimeMillis()
+        )
+        _statuses.value = _statuses.value + (phone to transform(current))
     }
 
-    fun setRunning(running: Boolean) {
-        _status.value = if (running) {
-            _status.value.copy(
+    @Synchronized
+    fun setRunning(phone: String, running: Boolean, statusText: String? = null) {
+        if (phone.isBlank()) return
+        val current = _statuses.value[phone] ?: Status()
+        val next = if (running) {
+            current.copy(
                 running = true,
-                startedAtMs = _status.value.startedAtMs ?: System.currentTimeMillis()
+                startedAtMs = current.startedAtMs ?: System.currentTimeMillis(),
+                statusText = statusText ?: current.statusText.ifBlank { "正在启动自动签到..." }
             )
         } else {
-            _status.value.copy(
+            current.copy(
                 running = false,
                 startedAtMs = null,
                 inSchedule = false,
-                statusText = "已关闭",
+                statusText = statusText ?: "已关闭",
                 nextRefreshAt = null,
                 activeSlotId = null,
                 courseNextAt = null,
@@ -64,5 +79,17 @@ object AutoSignRuntime {
                 signOutClosed = false
             )
         }
+        _statuses.value = _statuses.value + (phone to next)
+    }
+
+    @Synchronized
+    fun remove(phone: String) {
+        if (phone.isBlank()) return
+        _statuses.value = _statuses.value - phone
+    }
+
+    @Synchronized
+    fun clear() {
+        _statuses.value = emptyMap()
     }
 }
