@@ -14,107 +14,96 @@
 
 ## 界面预览
 
-### 1. 核心界面与多账号
+> 以下示例图已移除状态栏，所有账号、群聊、课程、地点与图库图片均为脱敏示例数据。
 
-深色极简底部四栏布局，登录后即可在左上角快速切换已保存账号；课程与群聊分开管理，签到结果自动落库便于追溯。
+### 1. 核心界面
+
+深色极简底部四栏布局，支持左上角快速切换已保存账号；课程与群聊分开管理，签到记录与每周自动计划一目了然。
 
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/01-login.jpg" width="180" alt="账号登录与多账号" /><br />
-      <sub><b>账号登录</b><br />多账号、免登录切换、Cookie 本地保存</sub>
+      <img src="docs/screenshots/01-course-tab.jpg" width="180" alt="课程签到主界面" /><br />
+      <sub><b>课程签到</b><br />汇总进行中课程签到，手动刷新获取</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/02-course-tab.jpg" width="180" alt="课程签到主界面" /><br />
-      <sub><b>课程签到</b><br />汇总进行中课程签到，右上角手动刷新</sub>
+      <img src="docs/screenshots/02-group-tab.jpg" width="180" alt="群聊签到主界面" /><br />
+      <sub><b>群聊签到</b><br />群列表排序隐藏、批量管理与手动填写</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/03-group-tab.jpg" width="180" alt="群聊签到主界面" /><br />
-      <sub><b>群聊签到</b><br />刷新群列表或手动填写提交群签到</sub>
+      <img src="docs/screenshots/03-records-tab.jpg" width="180" alt="签到记录" /><br />
+      <sub><b>签到记录</b><br />本地留存签到记录，结果状态清晰可查</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/04-records-tab.jpg" width="180" alt="签到记录" /><br />
-      <sub><b>签到记录</b><br />本地保留最近 200 条签到记录</sub>
+      <img src="docs/screenshots/04-auto-schedule.jpg" width="180" alt="自动签到每周计划" /><br />
+      <sub><b>自动签到</b><br />每周计划总览、配置导入导出与运行开关</sub>
     </td>
   </tr>
 </table>
 
-### 2. 自动签到 · 每周计划与时间段
+### 2. 编辑时间段 · 基础与课程签到
 
-以每周计划为主体管理自动签到，支持查看每日时间段启用情况与底部常驻运行状态控制；添加时间段时通过滚轮直观设定起止时间。
+每个时间段可独立设置或复用默认配置，支持滚轮选择起止时间、自定义课程刷新间隔、签到处理方式、位置坐标与拍照照片。
 
 <table>
   <tr>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/05-auto-schedule.jpg" width="180" alt="自动签到每周计划" /><br />
-      <sub><b>每周计划总览</b><br />周一至周日总览、全局默认设置与运行开关</sub>
-    </td>
     <td align="center" valign="top">
       <img src="docs/screenshots/06-slot-basic.jpg" width="180" alt="时间段基础设置" /><br />
-      <sub><b>时间段基础设置</b><br />滚轮选择起止时间，独立控制本段开关</sub>
+      <sub><b>基础设置</b><br />滚轮选择起止时间，独立控制本段开关</sub>
     </td>
-  </tr>
-</table>
-
-### 3. 课程签到 · 位置、照片与签退策略
-
-支持为课程签到单独指定位置（BD-09 坐标与常用地点备注）和预上传照片（未设置时自动回退默认照片或已注册人脸照片）；签退支持普通/位置/拍照模式、完成后自动关闭、独立刷新间隔以及可选的补充签退时间段。
-
-<table>
-  <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/07-course-location.jpg" width="180" alt="课程位置签到地点" /><br />
-      <sub><b>位置签到地点</b><br />地图回填、已保存地点与 BD-09 输入</sub>
+      <img src="docs/screenshots/07-course-settings.jpg" width="180" alt="课程签到运行设置" /><br />
+      <sub><b>课程运行设置</b><br />独立刷新间隔与普通/位置/拍照处理方式</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/12-course-location.jpg" width="180" alt="课程位置签到地点" /><br />
+      <sub><b>课程位置地点</b><br />地图选点、已保存地点与 BD-09 输入</sub>
     </td>
     <td align="center" valign="top">
       <img src="docs/screenshots/08-course-photo.jpg" width="180" alt="拍照签到照片" /><br />
-      <sub><b>拍照签到照片</b><br />相册预选上传，支持 objectId 填入</sub>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/09-signout-modes.jpg" width="180" alt="签退处理方式" /><br />
-      <sub><b>签退处理方式</b><br />普通/位置/拍照签退，成功后自动关闭</sub>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/screenshots/10-signout-strategy.jpg" width="180" alt="签退策略与轮询" /><br />
-      <sub><b>签退策略与轮询</b><br />独立间隔计时与可选补充签退时间段</sub>
+      <sub><b>拍照签到照片</b><br />从本地图库选图或填写 objectId</sub>
     </td>
   </tr>
 </table>
 
-### 4. 群聊签到 · 独立配置与地点管理
+### 3. 签退策略与群聊独立配置
 
-群聊签到支持“复用默认”与“本时间段单独设置”两种模式，刷新间隔（30 秒 ~ 15 分钟 + 1~15 秒随机延迟）与课程签到互不干扰；未单独设置群位置时自动回退课程位置签到地点。
+签退策略与群聊签到均独立计时（附带 1~15 秒随机延迟），支持按时间段筛选目标群聊并单独配置群位置签到地点。
 
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/11-group-settings.jpg" width="180" alt="群聊签到运行设置" /><br />
-      <sub><b>运行设置与刷新间隔</b><br />支持复用默认或单独设置，独立计时轮询</sub>
+      <img src="docs/screenshots/09-signout-strategy.jpg" width="180" alt="签退策略与轮询" /><br />
+      <sub><b>签退策略</b><br />独立签退轮询间隔与可选补充签退时段</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/12-group-location.jpg" width="180" alt="群位置签到地点" /><br />
-      <sub><b>群位置签到地点</b><br />未设置时回退课程地点，支持备注收藏</sub>
+      <img src="docs/screenshots/10-group-settings.jpg" width="180" alt="群聊签到运行设置" /><br />
+      <sub><b>群聊运行设置</b><br />独立刷新间隔与群签处理方式开关</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/11-group-location.jpg" width="180" alt="群位置签到地点" /><br />
+      <sub><b>目标群聊与位置</b><br />筛选目标群聊，配置群独立 BD-09 地点</sub>
     </td>
   </tr>
 </table>
 
-### 5. 百度地图选点与自备 AK 引导
+### 4. 设置与本地图库
 
-内置百度地图选点页，支持关键字搜索、地图拖动选点、BD-09 坐标解析与附近地点快捷切换；应用不内置任何 AK，首次使用时提供清晰的三步引导，一键复制包名与签名 SHA1 即可完成配置。
+设置页集中管理本地图库、百度地图 AK、帮助与检查更新；本地图库支持图集拖拽排序、按图集筛选与云盘预上传复用 `objectId`。
 
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/13-baidu-map-picker.jpg" width="180" alt="百度地图选点" /><br />
-      <sub><b>百度地图选点</b><br />搜索选点、BD-09 坐标与附近地点切换</sub>
+      <img src="docs/screenshots/05-settings.jpg" width="180" alt="应用设置" /><br />
+      <sub><b>应用设置</b><br />图库入口、AK 配置状态、帮助与检查更新</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/14-baidu-ak-step1-2.jpg" width="180" alt="启用百度地图第1-2步" /><br />
-      <sub><b>自备 AK · 第 1~2 步</b><br />一键复制包名与 SHA1，按指引创建 AK</sub>
+      <img src="docs/screenshots/13-local-gallery-albums.jpg" width="180" alt="本地图库图集" /><br />
+      <sub><b>本地图库 · 图集</b><br />图集拖拽排序与云盘预上传就绪概览</sub>
     </td>
     <td align="center" valign="top">
-      <img src="docs/screenshots/15-baidu-ak-step3.jpg" width="180" alt="启用百度地图第3步" /><br />
-      <sub><b>自备 AK · 第 3 步</b><br />仅勾选必需服务，Keystore 加密存本机</sub>
+      <img src="docs/screenshots/14-local-gallery-photos.jpg" width="180" alt="本地图库图片" /><br />
+      <sub><b>本地图库 · 图片</b><br />按图集筛选、批量管理与已上传标记</sub>
     </td>
   </tr>
 </table>
