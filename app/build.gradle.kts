@@ -16,8 +16,8 @@ android {
         applicationId = "com.cx.sign"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.4"
+        versionCode = 11
+        versionName = "1.5"
         // 只保留 64 位 ARM，尽量减小安装包（百度地图 so 体积占大头）
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -95,6 +95,4 @@ dependencies {
     implementation("com.baidu.lbsyun:BaiduMapSDK_Map:7.6.4.1")
     implementation("com.baidu.lbsyun:BaiduMapSDK_Search:7.6.4.1")
     implementation("com.baidu.lbsyun:BaiduMapSDK_Util:7.6.4.1")
-
-    testImplementation("junit:junit:4.13.2")
 }

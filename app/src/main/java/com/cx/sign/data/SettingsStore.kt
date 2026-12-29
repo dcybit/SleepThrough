@@ -63,11 +63,9 @@ object SettingsKeys {
     val BAIDU_PRIVACY_AGREED = booleanPreferencesKey("baidu_privacy_agreed")
     // 上次百度地图选点页的中心点（"lat,lng"），下次打开时回到这里
     val BAIDU_MAP_LAST_CENTER = stringPreferencesKey("baidu_map_last_center")
-    // 已成功上传到云盘的照片凭证缓存 JSON：Map<"accountKey|sourceSha256", CachedPhotoUpload>
-    // 照片内容不变时直接复用已有 objectId，避免重复占用学习通云盘空间
+    // 历史版本照片上传凭证缓存 JSON（仅用于旧本地预览路径引用保护与账号清理，不再写入）
     val PHOTO_UPLOAD_CACHE = stringPreferencesKey("photo_upload_cache_json")
-    // 图库图片预上传云盘映射 JSON：Map<"accountKey|imageId", GalleryCloudUpload>
-    // 导入图库后一次性上传云盘并记录 objectId，之后每次拍照签到选到这张图直接复用，不再重复上传
+    // 历史版本图库预上传映射 JSON（仅用于旧 objectId 兼容查找与图库删除/账号清理，不再写入）
     val GALLERY_CLOUD_UPLOADS = stringPreferencesKey("gallery_cloud_uploads_json")
 }
 
@@ -274,10 +272,6 @@ class SettingsStore(private val ctx: Context) {
         SavedLocationCodec.decodeList(p[SettingsKeys.SAVED_LOCS].orEmpty())
     }
 
-    val baiduPrivacyAgreed: Flow<Boolean> = ctx.prefs.data.map { p ->
-        p[SettingsKeys.BAIDU_PRIVACY_AGREED] ?: false
-    }
-
     suspend fun isBaiduPrivacyAgreed(): Boolean =
         ctx.prefs.data.first()[SettingsKeys.BAIDU_PRIVACY_AGREED] ?: false
 
@@ -393,11 +387,6 @@ class SettingsStore(private val ctx: Context) {
         return AutoSignConfig()
     }
 
-    /** 当前账号的自动签到配置（随账号切换自动切换）。 */
-    val autoSignConfig: Flow<AutoSignConfig> = ctx.prefs.data.map { p ->
-        configForPhone(p, p[SettingsKeys.CURRENT_PHONE].orEmpty())
-    }
-
     /** 全部账号各自的自动签到配置 Map<phone, config>。 */
     val autoSignConfigs: Flow<Map<String, AutoSignConfig>> = ctx.prefs.data.map { p ->
         decodeAutoSignConfigs(p)
@@ -432,72 +421,7 @@ class SettingsStore(private val ctx: Context) {
     private fun encodePhotoUploadCache(map: Map<String, CachedPhotoUpload>): String =
         json.encodeToString(MapSerializer(String.serializer(), CachedPhotoUpload.serializer()), map)
 
-    /** 查询某账号是否已为同一张本地图库原图上传过云盘照片凭证。 */
-    suspend fun getCachedPhotoUpload(accountKey: String, sourceHash: String): CachedPhotoUpload? {
-        if (accountKey.isBlank() || sourceHash.isBlank()) return null
-        val map = decodePhotoUploadCache(ctx.prefs.data.first())
-        return map[photoCacheKey(accountKey, sourceHash)]?.takeIf { it.objectId.isNotBlank() }
-    }
-
-    /** 记录已成功上传的照片凭证，后续相同原图直接复用 objectId，不再重复上传云盘。 */
-    suspend fun putCachedPhotoUpload(
-        accountKey: String,
-        sourceHash: String,
-        objectId: String,
-        localPath: String
-    ) {
-        if (accountKey.isBlank() || sourceHash.isBlank() || objectId.isBlank()) return
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodePhotoUploadCache(p))
-            val key = photoCacheKey(accountKey, sourceHash)
-            // 同一凭证可能已被其它入口记录过本地路径，保留有效路径并更新 objectId
-            val old = map[key]
-            val keepPath = localPath.ifBlank { old?.localPath.orEmpty() }
-            map.remove(key)
-            map[key] = CachedPhotoUpload(objectId = objectId, localPath = keepPath)
-            while (map.size > 200) {
-                val oldest = map.keys.firstOrNull() ?: break
-                map.remove(oldest)
-            }
-            p[SettingsKeys.PHOTO_UPLOAD_CACHE] = encodePhotoUploadCache(map)
-        }
-    }
-
-    /** 某条照片凭证失效时从缓存移除，避免后续继续复用失效 objectId。 */
-    suspend fun removeCachedPhotoUpload(accountKey: String, sourceHash: String, objectId: String) {
-        if (accountKey.isBlank() || sourceHash.isBlank()) return
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodePhotoUploadCache(p))
-            val key = photoCacheKey(accountKey, sourceHash)
-            if (map[key]?.objectId == objectId) {
-                map.remove(key)
-                p[SettingsKeys.PHOTO_UPLOAD_CACHE] = encodePhotoUploadCache(map)
-            }
-        }
-    }
-
-    /**
-     * 按账号 + objectId 清理缓存条目：缓存 objectId 失效时，即使已不知道原图的 sourceHash
-     * （例如设置在其它会话中选择并保存过），也能把所有指向该失效 objectId 的缓存一并移除。
-     */
-    suspend fun removeCachedPhotoUploadByObjectId(accountKey: String, objectId: String) {
-        val acc = accountKey.trim()
-        val oid = objectId.trim()
-        if (acc.isEmpty() || oid.isEmpty()) return
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodePhotoUploadCache(p))
-            val prefix = "$acc|"
-            val staleKeys = map.entries
-                .filter { (k, v) -> k.startsWith(prefix) && v.objectId == oid }
-                .map { it.key }
-            if (staleKeys.isNotEmpty()) {
-                staleKeys.forEach { map.remove(it) }
-                p[SettingsKeys.PHOTO_UPLOAD_CACHE] = encodePhotoUploadCache(map)
-            }
-        }
-    }
-
-    // ---------- 图库图片云盘预上传映射（每账号每图一个 objectId，签到选图直接复用） ----------
+    // ---------- 图库图片历史云盘映射（仅兼容旧配置中的 objectId 读取与清理） ----------
 
     private fun galleryUploadKey(accountKey: String, imageId: String): String =
         "${accountKey.trim()}|${imageId.trim()}"
@@ -518,14 +442,6 @@ class SettingsStore(private val ctx: Context) {
     private fun encodeGalleryCloudUploads(map: Map<String, GalleryCloudUpload>): String =
         json.encodeToString(MapSerializer(String.serializer(), GalleryCloudUpload.serializer()), map)
 
-    suspend fun getGalleryCloudUpload(accountKey: String, imageId: String): GalleryCloudUpload? {
-        val acc = accountKey.trim()
-        val id = imageId.trim()
-        if (acc.isEmpty() || id.isEmpty()) return null
-        val map = decodeGalleryCloudUploads(ctx.prefs.data.first())
-        return map[galleryUploadKey(acc, id)]
-    }
-
     /** 某账号全部图库云盘映射：imageId -> GalleryCloudUpload。 */
     suspend fun getGalleryCloudUploads(accountKey: String): Map<String, GalleryCloudUpload> {
         val acc = accountKey.trim()
@@ -538,175 +454,6 @@ class SettingsStore(private val ctx: Context) {
         return out
     }
 
-    /** 写入/更新一条图库云盘映射（同一账号同一图片只保留一条，覆盖旧值并刷新为最新）。 */
-    suspend fun putGalleryCloudUpload(upload: GalleryCloudUpload) {
-        val acc = upload.accountKey.trim()
-        val imageId = upload.imageId.trim()
-        val objectId = upload.objectId.trim()
-        if (acc.isEmpty() || imageId.isEmpty() || objectId.isEmpty()) return
-        val normalized = upload.copy(accountKey = acc, imageId = imageId, objectId = objectId)
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val key = galleryUploadKey(acc, imageId)
-            map.remove(key)
-            map[key] = normalized
-            while (map.size > 3000) {
-                val oldest = map.keys.firstOrNull() ?: break
-                map.remove(oldest)
-            }
-            p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-        }
-    }
-
-    /** 标记某张图的预上传凭证失效；若原本没有记录或对象不匹配则不动。 */
-    suspend fun markGalleryCloudUploadInvalid(
-        accountKey: String,
-        imageId: String,
-        objectId: String = "",
-        message: String = "照片凭证已失效"
-    ) {
-        val acc = accountKey.trim()
-        val id = imageId.trim()
-        if (acc.isEmpty() || id.isEmpty()) return
-        val now = System.currentTimeMillis()
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val key = galleryUploadKey(acc, id)
-            val old = map[key] ?: return@edit
-            if (objectId.isNotBlank() && old.objectId.isNotBlank() && old.objectId != objectId) return@edit
-            if (old.status == GalleryCloudUpload.STATUS_INVALID) return@edit
-            map[key] = old.copy(
-                status = GalleryCloudUpload.STATUS_INVALID,
-                message = message.take(160),
-                lastCheckedAtMs = now
-            )
-            p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-        }
-    }
-
-    /** 按 objectId 批量标记失信：用于旧缓存命中失效 objectId 时，把图库映射里指向同一 objectId 的条目一并标失效。 */
-    suspend fun markGalleryCloudUploadsInvalidByObjectId(
-        accountKey: String,
-        objectId: String,
-        message: String = "照片凭证已失效"
-    ) {
-        val acc = accountKey.trim()
-        val oid = objectId.trim()
-        if (acc.isEmpty() || oid.isEmpty()) return
-        val now = System.currentTimeMillis()
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val prefix = "$acc|"
-            var changed = false
-            map.keys.toList().forEach { k ->
-                if (!k.startsWith(prefix)) return@forEach
-                val v = map[k] ?: return@forEach
-                if (v.objectId == oid && v.status != GalleryCloudUpload.STATUS_INVALID) {
-                    map[k] = v.copy(
-                        status = GalleryCloudUpload.STATUS_INVALID,
-                        message = message.take(160),
-                        lastCheckedAtMs = now
-                    )
-                    changed = true
-                }
-            }
-            if (changed) p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-        }
-    }
-
-    /**
-     * objectId 失效后重传成功：把该账号下匹配旧 objectId 或同 sourceHash 的图库映射刷新成新 objectId 并恢复 ok，
-     * 保证失效兜底重传之后仍能继续复用新凭证。
-     */
-    suspend fun refreshGalleryCloudUploadsAfterReupload(
-        accountKey: String,
-        oldObjectId: String,
-        newObjectId: String,
-        sourceHash: String,
-        uploadedBytes: Long
-    ) {
-        val acc = accountKey.trim()
-        val newId = newObjectId.trim()
-        if (acc.isEmpty() || newId.isEmpty()) return
-        val oldId = oldObjectId.trim()
-        val hash = sourceHash.trim()
-        val now = System.currentTimeMillis()
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val prefix = "$acc|"
-            var changed = false
-            map.keys.toList().forEach { k ->
-                if (!k.startsWith(prefix)) return@forEach
-                val v = map[k] ?: return@forEach
-                val matchesOld = oldId.isNotBlank() && v.objectId == oldId
-                val matchesHash = hash.isNotBlank() && v.sourceHash == hash
-                if (matchesOld || matchesHash) {
-                    map[k] = v.copy(
-                        objectId = newId,
-                        sourceHash = v.sourceHash.ifBlank { hash },
-                        status = GalleryCloudUpload.STATUS_OK,
-                        uploadedAtMs = now,
-                        lastCheckedAtMs = now,
-                        uploadedBytes = uploadedBytes.coerceAtLeast(0L),
-                        message = ""
-                    )
-                    changed = true
-                }
-            }
-            if (changed) p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-        }
-    }
-
-    /**
-     * 记录一次上传受限（如未实名云盘容量为 0）。
-     * 若该图当前已有同 hash 的有效 ok 记录，不覆盖它（保留旧可用凭证）。
-     */
-    suspend fun markGalleryCloudUploadBlocked(
-        accountKey: String,
-        imageId: String,
-        sourceHash: String,
-        message: String
-    ) {
-        val acc = accountKey.trim()
-        val id = imageId.trim()
-        if (acc.isEmpty() || id.isEmpty()) return
-        val now = System.currentTimeMillis()
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val key = galleryUploadKey(acc, id)
-            val old = map[key]
-            if (old != null && old.isUsable && old.sourceHash == sourceHash) return@edit
-            map.remove(key)
-            map[key] = GalleryCloudUpload(
-                accountKey = acc,
-                imageId = id,
-                sourceHash = sourceHash,
-                objectId = "",
-                status = GalleryCloudUpload.STATUS_BLOCKED,
-                uploadedAtMs = 0L,
-                lastCheckedAtMs = now,
-                uploadedBytes = 0L,
-                message = message.take(160)
-            )
-            p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-        }
-    }
-
-    /** 删除图库图片时同步清理对应的云盘映射（不涉及云端文件）。 */
-    suspend fun removeGalleryCloudUploads(accountKey: String, imageIds: Set<String>) {
-        val acc = accountKey.trim()
-        if (acc.isEmpty() || imageIds.isEmpty()) return
-        val keysToRemove = imageIds.map { galleryUploadKey(acc, it) }.toSet()
-        ctx.prefs.edit { p ->
-            val map = LinkedHashMap(decodeGalleryCloudUploads(p))
-            val before = map.size
-            keysToRemove.forEach { map.remove(it) }
-            if (map.size != before) {
-                p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-            }
-        }
-    }
-
     /** 删除图库图片时清理所有账号下这些图片的云盘映射（按 imageId 匹配）。 */
     suspend fun removeGalleryCloudUploadsForAllAccounts(imageIds: Set<String>) {
         if (imageIds.isEmpty()) return
@@ -716,19 +463,6 @@ class SettingsStore(private val ctx: Context) {
             map.entries.removeAll { (_, v) -> v.imageId in imageIds }
             if (map.size != before) {
                 p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(map)
-            }
-        }
-    }
-
-    suspend fun clearGalleryCloudUploadsForAccount(accountKey: String) {
-        val acc = accountKey.trim()
-        if (acc.isEmpty()) return
-        val prefix = "$acc|"
-        ctx.prefs.edit { p ->
-            val map = decodeGalleryCloudUploads(p)
-            val filtered = map.filterKeys { !it.startsWith(prefix) }
-            if (filtered.size != map.size) {
-                p[SettingsKeys.GALLERY_CLOUD_UPLOADS] = encodeGalleryCloudUploads(filtered)
             }
         }
     }

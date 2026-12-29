@@ -80,10 +80,6 @@ object UpdateChecker {
         return 0
     }
 
-    /** 远端版本是否比本地新。 */
-    fun isNewer(latest: String, current: String): Boolean =
-        compareVersions(latest, current) > 0
-
     private fun parseVersion(version: String): List<Int> =
         version.trim()
             .trimStart('v', 'V')

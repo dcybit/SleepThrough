@@ -141,6 +141,7 @@ import com.cx.sign.network.GroupBrief
 import com.cx.sign.network.NetworkMonitor
 import com.cx.sign.network.QrCodePayload
 import com.cx.sign.network.RequestPacer
+import com.cx.sign.network.RiskSignalClassifier
 import com.cx.sign.util.QrImageDecoder
 import com.cx.sign.network.SignException
 import com.cx.sign.network.SignLocation
@@ -2855,70 +2856,76 @@ private fun GroupActivityItem(
     }
 
     /**
-     * 手动群聊拍照签到：每次现场选图上传并提交，不使用、也不修改自动页默认设置里的照片。
-     * 若云盘因账号未实名拒绝上传，则只读复用已保存的群聊照片凭证完成本次签到。
-     * 群聊同时要求位置（拍照+位置）时，携带 [loc] 与 fid 一并提交。
-     * 复用的缓存 objectId 若被服务端判为失效，会自动重传本地照片并重试提交一次。
+     * 手动群聊拍照签到（新版顺序）：先只从本地图库选图，拿到预检页之后、提交之前才现场生成扰动副本上传，
+     * 拿到全新 objectId 立即提交；环境异常/凭证失败时自动再上传一份重试一次。
+     * 云盘受限时仅回退到设置里已保存的群聊照片凭证（若有）；群签同时要求位置时携带 [loc] 与 fid。
      */
     suspend fun submitGroupPhoto(loc: SignLocation? = null) {
         status = "请从相册选择照片..."
         val savedPhoto = runCatching {
             CxApp.instance.settings.getAutoSignConfig(settings.phone).availableGroupPhotoCredential()
         }.getOrNull() ?: ("" to "")
-        val outcome = pickAndUploadSignPhoto(
-            client, settings.uid, "group_sign",
-            accountKey = settings.phone,
-            fallbackObjectId = savedPhoto.first,
-            fallbackLocalPath = savedPhoto.second
-        )
+        val outcome = pickSignPhotoLocal()
         val photo = when (outcome) {
             PhotoPickOutcome.Cancelled -> { status = "未选择照片"; return }
-            is PhotoPickOutcome.Failure -> { status = "照片上传失败：${outcome.message}"; return }
+            is PhotoPickOutcome.Failure -> { status = outcome.message; return }
             is PhotoPickOutcome.Success -> outcome.photo
         }
-        var objectId = photo.objectId
-        var type = photo.fileType
-        status = when {
-            photo.reusedSaved -> "云盘上传受限，已复用已保存的群聊签到照片，提交签到..."
-            photo.reusedCache -> "已复用此前上传的照片凭证（未占用新云盘空间），提交签到..."
-            else -> "照片上传成功，提交签到..."
+        val localFile = java.io.File(photo.localPath)
+        val canRetryFresh = localFile.exists() && localFile.length() > 0L
+        status = "照片已选择，正在上传新凭证..."
+        val objectId = try {
+            uploadSignPhotoForSubmit(
+                client = client,
+                uid = settings.uid,
+                localPath = photo.localPath,
+                fallbackObjectId = savedPhoto.first
+            )
+        } catch (e: SignException) {
+            status = e.message?.takeIf { it.isNotBlank() } ?: "照片上传失败"
+            return
+        } catch (e: Exception) {
+            status = "照片上传失败：${CxHttpClient.describeError(e)}"
+            return
         }
+        val type = photo.fileType
         fun buildPhotoResult(oid: String, t: String): String =
             """{"files":[{"name":"auto.$t","objectid":"$oid","type":"$t"}]}"""
         val fid = if (loc != null) settings.schoolId.ifBlank { "0" } else "0"
+        var riskReported = !canRetryFresh
         var res = client.groupSubmit(
             act.activeId, group.chatId, settings.uid,
             realname = settings.realname,
             location = loc,
             objectId = objectId,
             photoResult = buildPhotoResult(objectId, type),
-            fid = fid
+            fid = fid,
+            reportRiskOnFailure = !canRetryFresh
         )
-        // 缓存 objectId 失效（云盘文件被清理等）时，作废缓存并重传本地照片重试一次，与手动课程拍照保持一致
-        if (photo.reusedCache && isPhotoCredentialInvalidResult(res)) {
-            status = "缓存照片凭证已失效，重新上传照片..."
-            runCatching {
-                val fresh = reuploadStoredSignPhoto(
-                    client = client,
-                    uid = settings.uid,
-                    cacheAccount = photo.cacheAccount.ifBlank { settings.phone },
-                    sourceFile = java.io.File(photo.localPath),
-                    oldObjectId = photo.objectId,
-                    sourceHash = photo.sourceHash,
-                    fallbackObjectId = savedPhoto.first,
-                    fallbackLocalPath = savedPhoto.second
+        if (canRetryFresh && isPhotoCredentialInvalidResult(res)) {
+            status = "照片凭证未被接受，正在重新生成照片并重试..."
+            val retryObjectId = runCatching {
+                client.uploadFreshSignPhoto(
+                    uid = settings.uid.toLongOrNull() ?: 0L,
+                    sourceFile = localFile,
+                    preferredName = "group_${act.activeId}_${System.currentTimeMillis()}.$type"
                 )
-                objectId = fresh.objectId
-                type = fresh.fileType
+            }.getOrNull()
+            if (!retryObjectId.isNullOrBlank()) {
                 res = client.groupSubmit(
                     act.activeId, group.chatId, settings.uid,
                     realname = settings.realname,
                     location = loc,
-                    objectId = objectId,
-                    photoResult = buildPhotoResult(objectId, type),
-                    fid = fid
+                    objectId = retryObjectId,
+                    photoResult = buildPhotoResult(retryObjectId, type),
+                    fid = fid,
+                    reportRiskOnFailure = true
                 )
+                riskReported = true
             }
+        }
+        if (!riskReported && RiskSignalClassifier.isGuardSignal(res)) {
+            DeviceRiskGuard.report(settings.phone, res, "群聊拍照签到重试后仍异常")
         }
         status = "结果: ${res.display}"
         logDao.insertAndTrim(
@@ -3592,12 +3599,14 @@ private fun readQrFromClipboard(ctx: Context): String? {
 private suspend fun doCourseSign(
     client: CxClient, detail: ActivityDetail, settings: AccountState,
     brief: ActivityBrief? = null,
-    objectId: String? = null, loc: SignLocation? = null, code: String? = null,
+    objectId: String? = null, photoLocalPath: String? = null,
+    loc: SignLocation? = null, code: String? = null,
     qrEnc: String? = null, qrCode: String? = null
 ): SignOutcome {
     val ctx = CxClient.SignContext(
         activity = detail, uid = settings.uid.toLong(), fid = settings.schoolId,
-        realname = settings.realname, objectId = objectId, location = loc, signCode = code,
+        realname = settings.realname, objectId = objectId, photoLocalPath = photoLocalPath,
+        location = loc, signCode = code,
         qrEnc = qrEnc, qrCode = qrCode,
         courseId = brief?.courseId.orEmpty(), classId = brief?.classId.orEmpty(),
         manual = true
@@ -3648,8 +3657,8 @@ private fun ActivityItem(
         status = "已填入百度地图地点：${place.fullName}"
     }
 
-    // 拍照签到一条龙：点签到 → 开相册 → 统一选图/复用映射/上传云盘 → 提交（可携带位置签到坐标）
-    // 与设置页/群签共用 pickAndUploadSignPhoto + reuploadStoredSignPhoto，避免复制第二套缓存/压缩逻辑。
+    // 拍照签到一条龙（学习通 7.1.0 新版顺序）：点签到 → 从本地图库选图（仅本地，不上传）→
+    // preSign → 现场生成扰动副本上传拿全新 objectId → stuSignajax；环境异常时内部换新重试一次。
     fun launchPhotoSign(loc: SignLocation? = null): Boolean {
         mainAct ?: run {
             status = "MainActivity 不可用"; return false
@@ -3664,19 +3673,11 @@ private fun ActivityItem(
                 }
                 status = "请从本地图库选择照片..."
                 val settingsStore = CxApp.instance.settings
-                val savedCredential = runCatching {
-                    settingsStore.getAutoSignConfig(settings.phone).availableCoursePhotoCredential()
-                }.getOrNull()
-                val savedPhotoId = savedCredential?.first.orEmpty()
-                val savedPhotoPath = savedCredential?.second.orEmpty()
-                val pickedOutcome = pickAndUploadSignPhoto(
-                    client = client,
-                    uid = settings.uid,
-                    prefix = "course",
-                    accountKey = settings.phone,
-                    fallbackObjectId = savedPhotoId,
-                    fallbackLocalPath = savedPhotoPath
-                )
+                // 仅作为云盘上传受限时的历史凭证兜底，不再在选图阶段提前上传
+                val savedPhotoId = runCatching {
+                    settingsStore.getAutoSignConfig(settings.phone).availableCoursePhotoCredential().first
+                }.getOrNull().orEmpty()
+                val pickedOutcome = pickSignPhotoLocal()
                 val photo = when (pickedOutcome) {
                     is PhotoPickOutcome.Cancelled -> {
                         status = "未选择照片"
@@ -3688,44 +3689,16 @@ private fun ActivityItem(
                     }
                     is PhotoPickOutcome.Success -> pickedOutcome.photo
                 }
-                status = when {
-                    photo.reusedSaved -> "云盘上传受限，已复用已保存的签到照片凭证，签到中..."
-                    photo.reusedCache -> "已复用此前上传的照片凭证（未占用新云盘空间），签到中..."
-                    else -> "上传成功，签到中..."
-                }
+                status = "已选择本地照片，预签到后现场上传新凭证，签到中..."
                 val curDetail = detail ?: run { status = "详情丢失，请刷新列表"; return@launch }
-                var activePhoto = photo
-                var res = doCourseSign(client, curDetail, settings, brief = brief, objectId = activePhoto.objectId, loc = loc)
-                // 复用的缓存 objectId 若已失效（云盘文件被清理等），自动作废并上传一次本次所选照片重试，保证功能不回归
-                if (activePhoto.reusedCache && res.result != SignResult.SUCCESS && res.result != SignResult.ALREADY) {
-                    val errText = res.error.orEmpty()
-                    if (isPhotoCredentialInvalidMessage(errText)) {
-                        val sourceFile = activePhoto.galleryImage?.let { CxApp.instance.gallery.fileOf(it) }
-                            ?.takeIf { it.exists() }
-                            ?: java.io.File(activePhoto.localPath)
-                        status = "缓存照片凭证已失效，重新上传照片..."
-                        try {
-                            val fresh = reuploadStoredSignPhoto(
-                                client = client,
-                                uid = settings.uid,
-                                cacheAccount = activePhoto.cacheAccount.ifBlank { settings.phone },
-                                sourceFile = sourceFile,
-                                oldObjectId = activePhoto.objectId,
-                                sourceHash = activePhoto.sourceHash,
-                                fallbackObjectId = savedPhotoId,
-                                fallbackLocalPath = savedPhotoPath
-                            )
-                            activePhoto = fresh
-                            res = doCourseSign(client, curDetail, settings, brief = brief, objectId = fresh.objectId, loc = loc)
-                        } catch (_: Exception) {
-                            // 重新上传失败时保留原始结果，下面照常展示错误
-                        }
-                    }
-                }
+                val res = doCourseSign(
+                    client, curDetail, settings, brief = brief,
+                    objectId = savedPhotoId, photoLocalPath = photo.localPath, loc = loc
+                )
                 status = res.error?.takeIf { it.isNotBlank() } ?: "结果: ${res.result.display}"
                 onResult(res.result, curDetail.signTypeCode)
             } catch (e: Exception) {
-                status = "照片上传失败：${CxHttpClient.describeError(e)}"
+                status = "照片上传/签到失败：${CxHttpClient.describeError(e)}"
             } finally {
                 RequestPacer.endManualWindow(settings.phone)
                 signing = false
@@ -3952,8 +3925,7 @@ if (showLocConfig && !done && !selectionMode) {
                             color = SignColors.Rose
                         )
                         Text(
-                            "人脸校验使用账号已采集的档案照在内存中压缩为 ≤40KB 的校验小图并上传云盘完成 1:1 比对，" +
-                                "不会调用摄像头采集；每次校验需新的云盘凭证，已通过强压缩尽量降低云盘占用。",
+                            "请先在「设置 → 人脸校验参考照」中保存本人正脸照。",
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = CxColors.TextTertiary

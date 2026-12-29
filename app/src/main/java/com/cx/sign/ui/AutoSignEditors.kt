@@ -619,7 +619,9 @@ private fun LocationSettingSection(
 }
 
 /**
- * 照片设置区：显示当前生效照片（含本地预览图），支持提前从相册选择并上传、清空回退默认、手动填写 objectId。
+ * 照片设置区（学习通 7.1.0 新版签到流程）：
+ * 只从本地图库选择并保存本地路径，**不再提前上传云盘**；自动签到场次在 preSign 之后现场生成扰动副本上传拿新凭证。
+ * 保留旧版 objectId 输入框仅作历史兼容与云盘不可用时的兜底。
  */
 @Composable
 private fun PhotoSettingSection(
@@ -634,34 +636,18 @@ private fun PhotoSettingSection(
     accent: Color,
     uid: String,
     phone: String,
-    photoPrefix: String,
     onChange: (objectId: String, localPath: String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    suspend fun accountUploadClient(): CxClient {
-        val st = runCatching { CxApp.instance.settings.getAccountState(phone) }.getOrNull()
-        return if (st != null) CxApp.instance.accountClient(st.phone, st.cookiesJson)
-        else CxClient(accountKey = phone)
-    }
-    var uploading by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    // 本次编辑会话里刚选中的“缓存命中”原图信息：缓存 objectId 失效时可一键重新上传换新凭证
-    var cacheHitObjectId by remember { mutableStateOf("") }
-    var cacheHitSourceHash by remember { mutableStateOf("") }
-    var cacheHitImage by remember { mutableStateOf<LocalGalleryImage?>(null) }
-    val own = ownObjectId.isNotBlank()
+    val own = ownObjectId.isNotBlank() || ownLocalPath.isNotBlank()
     val effectiveId = if (own) ownObjectId else fallbackObjectId
     val effectivePath = if (own) ownLocalPath else fallbackLocalPath
-    val source = photoSourceLabel(own, effectiveId, ownLabel, fallbackLabel)
-    val cacheHitActive = own && cacheHitObjectId.isNotBlank() &&
-        ownObjectId == cacheHitObjectId && cacheHitImage != null
-    fun clearCacheHitMarker() {
-        cacheHitObjectId = ""
-        cacheHitSourceHash = ""
-        cacheHitImage = null
-    }
+    val hasPhoto = effectiveId.isNotBlank() || effectivePath.isNotBlank()
+    val source = photoSourceLabel(own, effectiveId.ifBlank { effectivePath }, ownLabel, fallbackLabel)
 
     SettingSectionCard(
         title = title,
@@ -682,7 +668,7 @@ private fun PhotoSettingSection(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = if (effectiveId.isNotBlank()) "已选照片" else "照片预览",
+                        text = if (hasPhoto) "已选照片" else "照片预览",
                         fontSize = 10.sp,
                         color = CxColors.TextTertiary
                     )
@@ -691,20 +677,20 @@ private fun PhotoSettingSection(
                         text = source,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (effectiveId.isNotBlank()) accent else SignColors.Warning,
+                        color = if (hasPhoto) accent else SignColors.Warning,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = if (effectiveId.isNotBlank()) {
-                            "objectId ${effectiveId.take(20)}${if (effectiveId.length > 20) "…" else ""}"
-                        } else {
-                            "可提前从图库选图并上传，自动签到直接使用"
+                        text = when {
+                            effectivePath.isNotBlank() || effectiveId.isNotBlank() ->
+                                "签到时就地生成新凭证上传（不提前占用云盘）"
+                            else -> "从本地图库选图，自动签到时现场上传新照片凭证"
                         },
                         fontSize = 10.sp,
                         color = CxColors.TextTertiary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -713,40 +699,32 @@ private fun PhotoSettingSection(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CxSecondaryButton(
                 text = when {
-                    uploading -> "上传中..."
-                    effectiveId.isBlank() -> "从本地图库选择"
-                    else -> "更换照片"
+                    picking -> "选择中..."
+                    hasPhoto -> "更换照片"
+                    else -> "从本地图库选择"
                 },
-                loading = uploading,
-                enabled = !uploading,
+                loading = picking,
+                enabled = !picking,
                 onClick = {
-                    if (uploading) return@CxSecondaryButton
-                    // 先收起键盘并清除输入框焦点，避免从相册返回后键盘自动弹出遮挡照片区
+                    if (picking) return@CxSecondaryButton
+                    // 先收起键盘并清除输入框焦点，避免从图库返回后键盘自动弹出遮挡照片区
                     focusManager.clearFocus()
                     keyboard?.hide()
-                    uploading = true
+                    picking = true
                     error = null
                     scope.launch {
                         try {
-                            when (val outcome = pickAndUploadSignPhoto(
-                                accountUploadClient(), uid, photoPrefix, accountKey = phone
-                            )) {
+                            when (val outcome = pickSignPhotoLocal()) {
                                 PhotoPickOutcome.Cancelled -> Unit
                                 is PhotoPickOutcome.Failure -> error = outcome.message
                                 is PhotoPickOutcome.Success -> {
                                     val pickedPhoto = outcome.photo
-                                    onChange(pickedPhoto.objectId, pickedPhoto.localPath)
-                                    if (pickedPhoto.reusedCache && pickedPhoto.galleryImage != null) {
-                                        cacheHitObjectId = pickedPhoto.objectId
-                                        cacheHitSourceHash = pickedPhoto.sourceHash
-                                        cacheHitImage = pickedPhoto.galleryImage
-                                    } else {
-                                        clearCacheHitMarker()
-                                    }
+                                    // 只保存本地图库路径，旧 objectId 明确置空，避免误用提前上传的旧凭证
+                                    onChange("", pickedPhoto.localPath)
                                 }
                             }
                         } finally {
-                            uploading = false
+                            picking = false
                         }
                     }
                 },
@@ -760,74 +738,28 @@ private fun PhotoSettingSection(
                     text = "清空照片",
                     onClick = {
                         error = null
-                        clearCacheHitMarker()
                         onChange("", "")
                     },
-                    enabled = !uploading,
+                    enabled = !picking,
                     modifier = Modifier.weight(1f),
                     minHeight = 40.dp
                 )
             }
         }
-        if (cacheHitActive) {
-            CxNotice(
-                message = "当前照片复用了此前上传的云盘凭证（未占用新云盘空间）。若签到提示照片/图片/objectId 失效，" +
-                    "可点下方按钮用本地图库原图重新上传换一个新凭证，后续不会再复用失效的缓存 objectId。",
-                tone = SignColors.Warning
-            )
-            CxSecondaryButton(
-                text = if (uploading) "重新上传中..." else "重新上传照片（换新凭证）",
-                loading = uploading,
-                enabled = !uploading,
-                onClick = {
-                    val picked = cacheHitImage ?: return@CxSecondaryButton
-                    if (uploading) return@CxSecondaryButton
-                    focusManager.clearFocus()
-                    keyboard?.hide()
-                    uploading = true
-                    error = null
-                    scope.launch {
-                        try {
-                            val fresh = reuploadFromGallerySignPhoto(
-                                client = accountUploadClient(),
-                                uid = uid,
-                                prefix = photoPrefix,
-                                cacheAccount = phone,
-                                picked = picked,
-                                oldObjectId = ownObjectId,
-                                sourceHash = cacheHitSourceHash
-                            )
-                            clearCacheHitMarker()
-                            onChange(fresh.objectId, fresh.localPath)
-                        } catch (e: PanUploadBlockedException) {
-                            error = e.message ?: "学习通云盘拒绝上传（账号未完成实名认证）"
-                        } catch (e: Exception) {
-                            error = CxHttpClient.describeError(e)
-                        } finally {
-                            uploading = false
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                minHeight = 38.dp,
-                borderColor = SignColors.Warning.copy(alpha = 0.45f),
-                contentColor = SignColors.Warning
-            )
-        }
+        CxNotice(
+            message = "新版学习通要求提交前现场生成照片凭证。这里只记录本地图库照片，自动签到时在预签到之后现场上传；" +
+                "若上传受限，才回退使用下方填写的旧版 objectId（如无可留空）。",
+            tone = SignColors.Info
+        )
         CxTextField(
             value = ownObjectId,
-            onValueChange = { v ->
-                val trimmed = v.trim()
-                // 手动改写 objectId 时旧的本地预览图已不对应，清掉预览路径
-                clearCacheHitMarker()
-                onChange(v, if (trimmed == ownObjectId) ownLocalPath else "")
-            },
-            label = "照片 objectId（自动填入或手动填写）",
-            enabled = !uploading,
+            onValueChange = { v -> onChange(v, ownLocalPath) },
+            label = "旧版照片 objectId（兼容兜底，可留空）",
+            enabled = !picking,
             modifier = Modifier.fillMaxWidth()
         )
         error?.let {
-            CxNotice(message = "选择/上传照片失败：$it", tone = SignColors.Danger)
+            CxNotice(message = "选择照片失败：$it", tone = SignColors.Danger)
         }
     }
 }
@@ -1095,9 +1027,9 @@ internal fun CourseSettingsEditor(
         PhotoSettingSection(
             title = "拍照签到照片",
             subtitle = if (isGlobalDefault) {
-                "课程拍照签到使用；可从图库选图并上传。未配置时，拍照签到将需手动处理。"
+                "课程拍照签到使用；从本地图库选图，提交签到时现场上传新凭证。未配置时，拍照签到将需手动处理。"
             } else {
-                "课程拍照签到使用；可从图库选图并上传。未单独设置时回退默认课程照片。"
+                "课程拍照签到使用；从本地图库选图，提交签到时现场上传新凭证。未单独设置时回退默认课程照片。"
             },
             ownObjectId = settings.photoObjectId,
             ownLocalPath = settings.photoLocalPath,
@@ -1108,7 +1040,6 @@ internal fun CourseSettingsEditor(
             accent = accent,
             uid = uid,
             phone = phone,
-            photoPrefix = "course_photo",
             onChange = { objectId, localPath ->
                 onChange(settings.copy(photoObjectId = objectId, photoLocalPath = localPath))
             }
@@ -1446,7 +1377,7 @@ private fun SignOutPolicyEditor(
         )
         PhotoSettingSection(
             title = "签退拍照签到照片",
-            subtitle = "签退拍照签到使用；可从图库选图并上传。未单独设置时回退课程签到照片。",
+            subtitle = "签退拍照签到使用；从本地图库选图，提交签退时现场上传新凭证。未单独设置时回退课程签到照片。",
             ownObjectId = policy.photoObjectId,
             ownLocalPath = policy.photoLocalPath,
             fallbackObjectId = courseFallbackPhotoId,
@@ -1456,7 +1387,6 @@ private fun SignOutPolicyEditor(
             accent = accent,
             uid = uid,
             phone = phone,
-            photoPrefix = "signout_photo",
             onChange = { objectId, localPath ->
                 onChange(policy.copy(photoObjectId = objectId, photoLocalPath = localPath))
             }
@@ -1584,7 +1514,7 @@ internal fun GroupSettingsEditor(
         )
         PhotoSettingSection(
             title = "群聊拍照签到照片",
-            subtitle = "群聊拍照签到使用；可从图库选图并上传，群签弹窗与群活动卡片也会复用这张照片。" +
+            subtitle = "群聊拍照签到使用；从本地图库选图，提交签到时现场上传新凭证，群签弹窗与群活动卡片也会复用这张照片。" +
                 if (isGlobalDefault) "未配置时，拍照群签将需手动处理。" else "未单独设置时回退默认群聊照片。",
             ownObjectId = settings.photoObjectId,
             ownLocalPath = settings.photoLocalPath,
@@ -1595,7 +1525,6 @@ internal fun GroupSettingsEditor(
             accent = accent,
             uid = uid,
             phone = phone,
-            photoPrefix = "group_photo",
             onChange = { objectId, localPath ->
                 onChange(settings.copy(photoObjectId = objectId, photoLocalPath = localPath))
             }
@@ -1666,7 +1595,7 @@ private fun SummaryPhotoRow(
     localPath: String,
     fallbackName: String
 ) {
-    val available = objectId.isNotBlank()
+    val available = objectId.isNotBlank() || localPath.isNotBlank()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(label, fontSize = 11.sp, color = CxColors.TextTertiary, modifier = Modifier.width(84.dp))
         Spacer(Modifier.width(6.dp))
@@ -1675,6 +1604,7 @@ private fun SummaryPhotoRow(
         Text(
             text = when {
                 objectId.isNotBlank() -> "$fallbackName（已就绪）"
+                localPath.isNotBlank() -> "$fallbackName（已选本地照片）"
                 else -> "未选照片（拍照签到将需手动处理）"
             },
             fontSize = 12.sp,
@@ -2183,10 +2113,11 @@ internal fun SlotEditorDialog(
                         locationValid = locValid(courseLocPreview.first, courseLocPreview.second),
                         photoPath = coursePhotoPathPreview,
                         photoLabel = when {
-                            coursePhotoIdPreview.isNotBlank() -> if (courseCustom && courseDraft.hasPhoto) "本时段独立照片" else "默认课程照片"
+                            coursePhotoIdPreview.isNotBlank() || coursePhotoPathPreview.isNotBlank() ->
+                                if (courseCustom && courseDraft.hasPhoto) "本时段独立照片" else "默认课程照片"
                             else -> "未选照片"
                         },
-                        photoReady = coursePhotoIdPreview.isNotBlank(),
+                        photoReady = coursePhotoIdPreview.isNotBlank() || coursePhotoPathPreview.isNotBlank(),
                         extra = if (courseEnabled) null else "课程签到未开启"
                     )
                     val courseSignOutPreview = if (courseCustom) courseDraft.signOutPolicy else config.defaultCourse.signOutPolicy
@@ -2207,10 +2138,11 @@ internal fun SlotEditorDialog(
                         locationValid = locValid(groupLocPreview.first, groupLocPreview.second),
                         photoPath = groupPhotoPathPreview,
                         photoLabel = when {
-                            groupPhotoIdPreview.isNotBlank() -> if (groupCustom && groupDraft.hasPhoto) "本时段独立照片" else "默认群聊照片"
+                            groupPhotoIdPreview.isNotBlank() || groupPhotoPathPreview.isNotBlank() ->
+                                if (groupCustom && groupDraft.hasPhoto) "本时段独立照片" else "默认群聊照片"
                             else -> "未选照片"
                         },
-                        photoReady = groupPhotoIdPreview.isNotBlank(),
+                        photoReady = groupPhotoIdPreview.isNotBlank() || groupPhotoPathPreview.isNotBlank(),
                         extra = if (groupEnabled) {
                             if (groupIdsPreview.isEmpty()) "尚未选择目标群聊" else "已选 ${groupIdsPreview.size} 个群"
                         } else "群聊签到未开启"

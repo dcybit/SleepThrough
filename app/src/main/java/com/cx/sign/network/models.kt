@@ -26,7 +26,9 @@ data class ActivityListResponse(
     val data: ActivityListData?
 ) {
     data class ActivityListData(
-        val activeList: List<ActivityBrief>?
+        val activeList: List<ActivityBrief>?,
+        /** 7.1.0 新版签到页 preSign 需要透传的 data.ext */
+        val ext: String? = null
     )
 }
 
@@ -56,7 +58,9 @@ data class ActivityBrief(
     val nameOne: String? = null,
     val course: Course? = null,
     val courseId: String? = null,
-    val classId: String? = null
+    val classId: String? = null,
+    /** 活动列表接口返回的 data.ext 原样 JSON 字符串，供新版 preSign 表单透传。 */
+    val ext: String? = null
 ) {
     val isSignOut: Boolean get() = SignActivityType.isSignOut(type, activeType)
     val isSupportedSign: Boolean get() = SignActivityType.isSupported(type, activeType)
@@ -83,7 +87,9 @@ data class ActivityDetail(
     // 签退关联信息（来自 getPPTActiveInfo 的 data；无签退时为空）
     val signInId: Long? = null,
     val signOutId: Long? = null,
-    val signOutPublishAtMs: Long? = null
+    val signOutPublishAtMs: Long? = null,
+    /** 活动列表 data.ext，用于新版 preSign 的 ext 表单字段；旧路由可留空。 */
+    val ext: String? = null
 ) {
     /** 拍照签到同时要求位置：必须先选定/填写签到地点，再选照片提交。 */
     val photoRequiresLocation: Boolean
@@ -94,8 +100,6 @@ data class ActivityDetail(
     /** 主签到是否配置了“下课签退”：得到发布时间戳或已发布的签退活动 id。 */
     val hasScheduledSignOut: Boolean get() = signOutPublishAtMs != null || signOutId != null
 
-    /** 签退活动已经发布（signOutId 为对应签退活动的 activeId）。 */
-    val signOutPublished: Boolean get() = (signOutId ?: 0L) > 0L
 }
 
 /**
@@ -117,16 +121,16 @@ object QrCodePayload {
     )
 
     fun parse(raw: String): Parsed? {
-        val s = raw.trim()
+        val s = raw.trim().trim('"', '\'', ' ', '\n', '\r', '\t')
         if (s.isEmpty()) return null
-        val enc = extract(s, "enc")
+        val enc = extractAny(s, arrayOf("enc", "Enc", "ENC"))
         if (!enc.isNullOrBlank()) {
-            val aid = extract(s, "aid") ?: extract(s, "id")
-            val code = extract(s, "Code") ?: extract(s, "c")
+            val aid = extractAny(s, arrayOf("aid", "activeId", "activeid", "active_id", "id"))
+            val code = extractAny(s, arrayOf("Code", "code", "c"))
             return Parsed(enc, aid, code)
         }
         // 纯 enc：必须是较长的字母数字混合串，避免把剪贴板里的验证码/数字误当成二维码直接提交
-        if (!s.contains('=') && !s.contains(' ') && s.length >= 16 &&
+        if (!s.contains('=') && !s.contains(' ') && s.length >= 12 &&
             s.matches(Regex("[A-Za-z0-9_-]+")) && s.any { it.isLetter() } && s.any { it.isDigit() }
         ) {
             return Parsed(s)
@@ -134,8 +138,15 @@ object QrCodePayload {
         return null
     }
 
+    private fun extractAny(s: String, keys: Array<String>): String? {
+        for (key in keys) {
+            extract(s, key)?.let { return it }
+        }
+        return null
+    }
+
     private fun extract(s: String, key: String): String? {
-        val m = Regex("(?:^|[?&#:])${Regex.escape(key)}=([^&#\\s]+)").find(s) ?: return null
+        val m = Regex("(?i)(?:^|[?&#:])${Regex.escape(key)}=([^&#\\s]+)").find(s) ?: return null
         return runCatching { java.net.URLDecoder.decode(m.groupValues[1], "UTF-8") }.getOrNull()
             ?.trim()?.takeIf { it.isNotEmpty() }
     }
@@ -246,10 +257,6 @@ object GeoCoordinate {
         }
         return parse(latRaw, -90.0, 90.0, "纬度") to parse(lngRaw, -180.0, 180.0, "经度")
     }
-
-    fun parseLat(raw: String): Double = parse(raw, -90.0, 90.0, "纬度")
-
-    fun parseLng(raw: String): Double = parse(raw, -180.0, 180.0, "经度")
 
     /** 输出不带科学计数法的十进制字符串，固定 [SCALE] 位小数（末尾补 0，如 39.9163 → 39.916300） */
     fun format(value: Double): String {

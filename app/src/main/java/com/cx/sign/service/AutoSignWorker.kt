@@ -41,6 +41,8 @@ import com.cx.sign.network.DeviceRiskGuard
 import com.cx.sign.network.GroupActivityBrief
 import com.cx.sign.network.GroupBrief
 import com.cx.sign.network.RequestPacer
+import com.cx.sign.network.RiskGuardPausedException
+import com.cx.sign.network.RiskSignalClassifier
 import com.cx.sign.network.SignException
 import com.cx.sign.network.SignLocation
 import com.cx.sign.network.SignResult
@@ -57,6 +59,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.time.ZonedDateTime
 import java.util.Date
@@ -101,8 +104,8 @@ internal class AutoSignWorker(
         runCatching { CxApp.instance.settings.getAutoEnabledPhones().contains(phone) }.getOrDefault(true)
 
     /**
-     * 自动签到照片解析：常规情况直接复用图库映射；分享包导入等场景 photoObjectId 被清空但本地照片存在时，
-     * 首次自动签到先按方案 A 上传一次换取 objectId 并回写配置，之后继续走复用。
+     * 自动签到照片解析（学习通 7.1.0 新版）：只解析配置对应的本地图库原图/历史本地副本与兜底 objectId，
+     * **不再在轮询阶段提前上传云盘**；真正上传推迟到 preSign 之后、提交之前的现场新凭证上传。
      */
     private suspend fun resolveAutoPhoto(
         config: AutoSignConfig,
@@ -110,17 +113,7 @@ internal class AutoSignWorker(
         kind: AutoSignPhotoKind,
         account: AccountState
     ): AutoSignPhotoResolution? {
-        var resolved = AutoSignPhotoResolver.resolve(phone, config, slot, kind)
-        if (resolved != null && resolved.objectId.isBlank() && resolved.canReupload) {
-            resolved = try {
-                AutoSignPhotoResolver.reuploadAndPersist(phone, account.uid, client, slot?.id, resolved) ?: resolved
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                resolved
-            }
-        }
-        return resolved
+        return AutoSignPhotoResolver.resolve(phone, config, slot, kind)
     }
     // 本次服务运行期间已成功/已过期处理的签到活动，避免重复提交
     private val handledIds = mutableSetOf<Long>()
@@ -1674,6 +1667,7 @@ internal class AutoSignWorker(
 
         var location: SignLocation? = null
         var photoObjectId: String? = null
+        var photoLocalPath: String? = null
         var resolvedPhoto: AutoSignPhotoResolution? = null
         if (detail.ifPhoto == 1) {
             if (!policy.autoPhoto) {
@@ -1681,13 +1675,17 @@ internal class AutoSignWorker(
                 logOnceSignOut(brief, task, detail, "需手动处理：未开启签退拍照自动提交")
                 return ActivityOutcome.MANUAL
             }
-            // 方案A：优先命中图库图片的云盘预上传映射（复用 objectId，必要时同步自动配置）；
-            // 未命中时保持原签退照片/课程照片配置（签退策略独立照片 > 课程签到照片，不再回退账号级人脸照片）
+            // 新版：解析本地图库原图/历史本地副本用于提交前现场生成新凭证；旧 objectId 仅作兜底
             resolvedPhoto = resolveAutoPhoto(config, slot, AutoSignPhotoKind.SIGN_OUT, account)
             photoObjectId = (resolvedPhoto?.objectId ?: config.signOutPhotoFor(slot)).trim()
-            if (photoObjectId.isNullOrBlank()) {
+            val configuredLocal = resolvedPhoto?.localPath?.takeIf { it.isNotBlank() }
+                ?: config.signOutPhotoPathFor(slot)
+            val localFile = configuredLocal.takeIf { it.isNotBlank() }?.let { File(it) }
+                ?.takeIf { it.exists() && it.length() > 0L }
+            photoLocalPath = localFile?.absolutePath
+            if (photoObjectId.isBlank() && photoLocalPath.isNullOrBlank()) {
                 manualSignOutIds.add(id)
-                logOnceSignOut(brief, task, detail, "需手动处理：未配置签退拍照照片或首次上传照片凭证失败")
+                logOnceSignOut(brief, task, detail, "需手动处理：未配置签退拍照照片且本地图库照片不可用")
                 return ActivityOutcome.MANUAL
             }
             if (detail.photoRequiresLocation) {
@@ -1743,6 +1741,7 @@ internal class AutoSignWorker(
             realname = account.realname,
             location = location,
             objectId = photoObjectId,
+            photoLocalPath = photoLocalPath,
             courseId = task.courseId,
             classId = task.classId
         )
@@ -2045,12 +2044,17 @@ internal class AutoSignWorker(
                     logGroupOnce(act, group, "需手动处理：未开启拍照群签自动提交", groupSignType)
                     return ActivityOutcome.MANUAL
                 }
-                // 方案A：优先命中图库图片的云盘预上传映射（复用 objectId，必要时同步自动配置）
+                // 新版：解析本地图库原图/历史本地副本，在群聊预检之后、提交之前现场生成新凭证上传；
+                // 旧 objectId 仅作上传受限/本地文件缺失时的历史兜底
                 val resolvedPhoto = resolveAutoPhoto(config, slot, AutoSignPhotoKind.GROUP, account)
-                val objectId = (resolvedPhoto?.objectId ?: config.groupPhotoFor(slot)).trim()
-                if (objectId.isBlank()) {
+                val fallbackObjectId = (resolvedPhoto?.objectId ?: config.groupPhotoFor(slot)).trim()
+                val photoPath = resolvedPhoto?.localPath?.takeIf { it.isNotBlank() }
+                    ?: config.groupPhotoPathFor(slot)
+                val localFile = photoPath.takeIf { it.isNotBlank() }?.let { File(it) }
+                    ?.takeIf { it.exists() && it.length() > 0L }
+                if (fallbackObjectId.isBlank() && localFile == null) {
                     manualGroupIds.add(aid)
-                    logGroupOnce(act, group, "需手动处理：未配置拍照群签照片或首次上传照片凭证失败", groupSignType)
+                    logGroupOnce(act, group, "需手动处理：未配置拍照群签照片且本地图库照片不可用", groupSignType)
                     return ActivityOutcome.MANUAL
                 }
                 // 群聊“拍照+位置”：同时要求位置时额外携带地点与 fid
@@ -2069,35 +2073,55 @@ internal class AutoSignWorker(
                         return ActivityOutcome.MANUAL
                     }
                 }
-                val photoPath = resolvedPhoto?.localPath?.takeIf { it.isNotBlank() } ?: config.groupPhotoPathFor(slot)
                 val ext = photoTypeFromPath(photoPath)
-                suspend fun submitGroupPhoto(oid: String): SignResult {
+                suspend fun submitGroupPhoto(oid: String, reportRisk: Boolean): SignResult {
                     val photoResult = """{"files":[{"name":"auto.$ext","objectid":"$oid","type":"$ext"}]}"""
                     return client.groupSubmit(
                         aid, group.chatId, account.uid, realname = account.realname,
                         location = photoLoc,
                         objectId = oid,
                         photoResult = photoResult,
-                        fid = if (photoLoc != null) account.schoolId.ifBlank { "0" } else "0"
+                        fid = if (photoLoc != null) account.schoolId.ifBlank { "0" } else "0",
+                        reportRiskOnFailure = reportRisk
                     )
                 }
-                lastGroupAttemptAt[aid] = System.currentTimeMillis()
-                var submittedResult = submitGroupPhoto(objectId)
-                // 失效兜底：群聊提交失败统一落到 UNKNOWN/NEED_PHOTO，无法区分原始错误文案；
-                // 与手动群签链路保持一致，照片配置可重传时重传一次、刷新映射与配置后用新 objectId 重试一次。
-                if (resolvedPhoto != null && resolvedPhoto.canReupload &&
-                    AutoSignPhotoResolver.isPhotoCredentialFailure(submittedResult)
-                ) {
-                    val fresh = try {
-                        AutoSignPhotoResolver.reuploadAndPersist(phone, account.uid, client, slot?.id, resolvedPhoto)
-                    } catch (e: CancellationException) {
+                suspend fun freshUpload(tag: String): String? {
+                    val source = localFile ?: return null
+                    return try {
+                        client.uploadFreshSignPhoto(
+                            uid = account.uid.toLongOrNull() ?: 0L,
+                            sourceFile = source,
+                            preferredName = "auto_group_${aid}_${tag}.$ext"
+                        )
+                    } catch (e: RiskGuardPausedException) {
                         throw e
                     } catch (_: Exception) {
                         null
                     }
-                    if (fresh != null) {
-                        submittedResult = submitGroupPhoto(fresh.objectId)
+                }
+                lastGroupAttemptAt[aid] = System.currentTimeMillis()
+                var riskReported = true
+                var submittedResult: SignResult
+                val firstFresh = freshUpload("1_${System.currentTimeMillis()}")
+                if (firstFresh != null) {
+                    // 首次环境异常/照片凭证失败先抑制风控上报，争取现场换一份新照片再试一次
+                    riskReported = false
+                    submittedResult = submitGroupPhoto(firstFresh, reportRisk = false)
+                } else {
+                    if (fallbackObjectId.isBlank()) {
+                        throw SignException(SignResult.NEED_PHOTO, "上传签到照片失败，请检查网络或账号云盘状态")
                     }
+                    submittedResult = submitGroupPhoto(fallbackObjectId, reportRisk = true)
+                }
+                if (!riskReported && AutoSignPhotoResolver.isPhotoCredentialFailure(submittedResult)) {
+                    val retryFresh = freshUpload("2_${System.currentTimeMillis()}")
+                    if (retryFresh != null) {
+                        submittedResult = submitGroupPhoto(retryFresh, reportRisk = true)
+                        riskReported = true
+                    }
+                }
+                if (!riskReported && RiskSignalClassifier.isGuardSignal(submittedResult)) {
+                    DeviceRiskGuard.report(phone, submittedResult, "群聊拍照签到重试后仍异常")
                 }
                 submittedResult
             }
@@ -2166,9 +2190,10 @@ internal class AutoSignWorker(
     }
 
     /**
- * 课程签到/签退的统一提交流程：先使用解析后的照片 objectId 提交；
- * 若服务端明确返回照片凭证失效，且本地有可重传源文件，则重传一次并刷新映射/配置后重试一次。
- * 仅对照片类失败触发兜底，其它错误行为与原流程一致。
+ * 课程签到/签退的统一提交流程（学习通 7.1.0 新版）：
+ * 把本地照片路径随 [CxClient.SignContext] 交给 CxClient，由其在 preSign 之后现场生成扰动副本上传新凭证并提交；
+ * 首次遇到环境异常/照片凭证失败时 CxClient 内部会抑制风控上报、再上传一份新照片重试一次，重试仍失败才进入风控保护。
+ * 这里只负责捕获异常并返回结果与文案，保持调用方对其它错误类型的处理不变。
  */
 private suspend fun submitCourseSignWithPhotoFallback(
         ctx: CxClient.SignContext,
@@ -2176,29 +2201,13 @@ private suspend fun submitCourseSignWithPhotoFallback(
         slotId: String?,
         uid: String
     ): Pair<SignResult, String?> {
-        suspend fun submit(objectId: String?): Pair<SignResult, String?> =
-            runCatching { client.handleCourseSign(ctx.copy(objectId = objectId)) }.fold(
-                onSuccess = { it to null },
-                onFailure = { e ->
-                    (if (e is SignException) e.result else SignResult.UNKNOWN) to e.message
-                }
-            )
-
-        val first = submit(photo?.objectId ?: ctx.objectId)
-        if (photo == null || !photo.canReupload ||
-            !AutoSignPhotoResolver.isPhotoCredentialFailure(first.first, first.second)
-        ) {
-            return first
-        }
-        val fresh = try {
-            AutoSignPhotoResolver.reuploadAndPersist(phone, uid, client, slotId, photo)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-        if (fresh == null) return first
-        return submit(fresh.objectId)
+        val submitObjectId = photo?.objectId?.takeIf { it.isNotBlank() } ?: ctx.objectId
+        return runCatching { client.handleCourseSign(ctx.copy(objectId = submitObjectId)) }.fold(
+            onSuccess = { it to null },
+            onFailure = { e ->
+                (if (e is SignException) e.result else SignResult.UNKNOWN) to e.message
+            }
+        )
     }
 
     private fun photoTypeFromPath(path: String, fallback: String = "jpg"): String {
@@ -2288,6 +2297,7 @@ private suspend fun submitCourseSignWithPhotoFallback(
 
         var location: SignLocation? = null
         var photoObjectId: String? = null
+        var photoLocalPath: String? = null
         var resolvedPhoto: AutoSignPhotoResolution? = null
         if (detail.ifPhoto == 1) {
             if (!courseSettings.autoPhoto) {
@@ -2295,13 +2305,17 @@ private suspend fun submitCourseSignWithPhotoFallback(
                 logOnce(brief, detail, "需手动处理：未开启拍照签到自动提交")
                 return ActivityOutcome.MANUAL
             }
-            // 方案A：优先命中图库图片的云盘预上传映射（复用 objectId，必要时同步自动配置）；
-            // 未命中时保持原配置（本时间段照片 > 全局默认课程照片，不再回退账号级人脸照片）
+            // 新版：解析本地图库原图/历史本地副本用于提交前现场生成新凭证；旧 objectId 仅作兜底
             resolvedPhoto = resolveAutoPhoto(config, slot, AutoSignPhotoKind.COURSE, account)
             photoObjectId = (resolvedPhoto?.objectId ?: config.coursePhotoFor(slot)).trim()
-            if (photoObjectId.isNullOrBlank()) {
+            val configuredLocal = resolvedPhoto?.localPath?.takeIf { it.isNotBlank() }
+                ?: config.coursePhotoPathFor(slot)
+            val localFile = configuredLocal.takeIf { it.isNotBlank() }?.let { File(it) }
+                ?.takeIf { it.exists() && it.length() > 0L }
+            photoLocalPath = localFile?.absolutePath
+            if (photoObjectId.isBlank() && photoLocalPath.isNullOrBlank()) {
                 manualIds.add(id)
-                logOnce(brief, detail, "需手动处理：未配置拍照签到照片或首次上传照片凭证失败")
+                logOnce(brief, detail, "需手动处理：未配置拍照签到照片且本地图库照片不可用")
                 return ActivityOutcome.MANUAL
             }
             if (detail.photoRequiresLocation) {
@@ -2351,6 +2365,7 @@ private suspend fun submitCourseSignWithPhotoFallback(
             realname = account.realname,
             location = location,
             objectId = photoObjectId,
+            photoLocalPath = photoLocalPath,
             courseId = brief.courseId.orEmpty(),
             classId = brief.classId.orEmpty()
         )

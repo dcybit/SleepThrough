@@ -33,16 +33,13 @@ import kotlin.random.Random
 
 private const val TAG = "CxClient"
 
-/** 单张签到照片的本地大小上限：签到云盘只需要 1280px 小图，超过该值说明选到了超大原图/异常文件，直接拦下避免浪费配额。 */
-private const val MAX_SIGN_PHOTO_UPLOAD_BYTES = 8L * 1024L * 1024L
-
 // 学习通设备信息接口（sso）使用的 RSA-1024 公钥与 UA 盐，用来生成位置签到需要的 signConfig
 private const val LOC_RSA_PUB =
     "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC79d8Ot0hCbxxSISC6x8SCwTBspFSzlLKHJUYqoFNu1TSRaw4hEYkOnvEaL1VyoxV6HXcDrzwYvaFZaZaPQPFnfCHZy5dQwxcmifgSHqS+oKXw40Ys4cVIqnU5d90S7EWSRdBglX489jlqVaNcQSkDx2TYmC+DbAq9FV/BU09ISQIDAQAB"
 
-// 人脸档案照片重传使用的 pan-yz 应用凭证（学习通客户端公开参数，不包含用户信息）
-private const val PAN_FACE_APP_ID = "B44F2B1D-03D0-47FF-A458-B734A9BF1FD2"
-private const val PAN_FACE_SECRET = "E39AB4163EC677E5BF3F80199945B1B4"
+// 云盘图片上传使用的 pan-yz 应用凭证（学习通客户端公开参数，不包含用户信息）
+private const val PAN_UPLOAD_APP_ID = "B44F2B1D-03D0-47FF-A458-B734A9BF1FD2"
+private const val PAN_UPLOAD_SECRET = "E39AB4163EC677E5BF3F80199945B1B4"
 private const val ARCHIVE_FACE_MIN_BYTES = 1024
 private const val MAX_FACE_ARCHIVE_DOWNLOAD_BYTES = 8L * 1024L * 1024L
 private const val MAX_FACE_ARCHIVE_INFO_BYTES = 512L * 1024L
@@ -90,15 +87,19 @@ class CxClient(
     }
 
     /** R2：签到/校验响应统一解析入口——解析后对平台风控类结果自动上报。 */
-    private fun parseSignResult(raw: String, submission: Boolean = true): SignResult {
+    private fun parseSignResult(
+        raw: String,
+        submission: Boolean = true,
+        reportRiskOnFailure: Boolean = true
+    ): SignResult {
         val result = SignResult.fromRaw(raw)
-        reportRisk(result, raw.take(160))
+        if (reportRiskOnFailure) reportRisk(result, raw.take(160))
         if (submission) RequestPacer.noteSignOutcome(effectiveAccountKey(), result)
         return result
     }
 
-    private fun jsonRiskSignal(result: Int, errorMsg: String?): SignResult? =
-        RiskSignalClassifier.classifyError(result, errorMsg)
+    /** 活动列表 data.ext（新版 preSign 表单参数）按 activeId 缓存；activityDetail 单独调用时也能带上。 */
+    private val activityExtCache = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
     /** 最近一次预签到页地址，位置签到提交时作为 Referer 通过服务端权鉴校验 */
     @Volatile
@@ -207,11 +208,6 @@ class CxClient(
         }
         siteName to fid
     }
-
-    suspend fun parseSchoolName(): String = fetchSchoolInfo().first
-
-    /** 从 i.chaoxing.com/base 抓学校 fid (schoolid)（兼容旧调用，内部复用 fetchSchoolInfo 的一次请求）。 */
-    suspend fun fetchSchoolIdFromBase(): String = fetchSchoolInfo().second
 
     // ---------- 课程 ----------
 
@@ -325,7 +321,9 @@ class CxClient(
                         "拉取课程签到失败" + if (msg.isNotBlank()) "：$msg" else "（result=$resultCode）"
                     )
                 }
-                val arr = j.optJSONObject("data")?.optJSONArray("activeList")
+                val dataObj = j.optJSONObject("data")
+                val listExt = extractActivityExt(dataObj)
+                val arr = dataObj?.optJSONArray("activeList")
                 val result: List<ActivityBrief> = arr?.let { list ->
                     (0 until list.length()).map { i ->
                         val o = list.getJSONObject(i)
@@ -333,14 +331,18 @@ class CxClient(
                         val activeType = if (o.has("activeType") && !o.isNull("activeType")) {
                             o.optInt("activeType", rawType)
                         } else rawType
+                        val id = o.optLong("id")
+                        val itemExt = extractActivityExt(o) ?: listExt
+                        if (!itemExt.isNullOrBlank()) activityExtCache[id] = itemExt
                         ActivityBrief(
-                            id = o.optLong("id"),
+                            id = id,
                             type = rawType,
                             status = o.optInt("status"),
                             activeType = activeType,
                             // 接口里 name 常为 JSON null，optString 会得到空串；转成 null 让界面和签到记录回退到 nameOne
                             name = o.optString("name").takeIf { it.isNotBlank() },
-                            nameOne = o.optString("nameOne").takeIf { it.isNotBlank() }
+                            nameOne = o.optString("nameOne").takeIf { it.isNotBlank() },
+                            ext = itemExt
                         )
                     }
                 } ?: emptyList()
@@ -397,6 +399,11 @@ class CxClient(
         val ifopenAddress = infoData?.optInt("ifopenAddress", 0) ?: 0
         val locationText = infoData?.optString("locationText").takeUnless { it == "null" }?.takeIf { it.isNotBlank() }
         val locationRange = infoData?.optString("locationRange").takeUnless { it == "null" }?.takeIf { it.isNotBlank() }
+        val activityExt = activityExtCache[activeId]
+            ?: extractActivityExt(infoData)
+            ?: extractActivityExt(j.optJSONObject("data"))
+            ?: extractActivityExt(j)
+        if (!activityExt.isNullOrBlank()) activityExtCache[activeId] = activityExt
         ActivityDetail(
             id = j.optLong("id"),
             name = j.optString("name", null),
@@ -415,8 +422,22 @@ class CxClient(
             locationRange = locationRange,
             signInId = signInId,
             signOutId = signOutId,
-            signOutPublishAtMs = signOutPublishAtMs
+            signOutPublishAtMs = signOutPublishAtMs,
+            ext = activityExt
         )
+    }
+
+    /** 从活动列表/详情 JSON 对象中提取 ext：兼容 JSONObject、JSONArray 或已序列化字符串。 */
+    private fun extractActivityExt(obj: JSONObject?): String? {
+        if (obj == null || !obj.has("ext") || obj.isNull("ext")) return null
+        val raw = obj.opt("ext")
+        val text = when (raw) {
+            is JSONObject -> raw.toString()
+            is org.json.JSONArray -> raw.toString()
+            is String -> raw.trim()
+            else -> null
+        }
+        return text?.takeIf { it.isNotBlank() && it != "null" && it != "{}" && it != "[]" }
     }
 
     private fun optPositiveLong(obj: JSONObject?, key: String): Long? {
@@ -506,11 +527,14 @@ class CxClient(
         rcode: String? = null
     ): String? = withContext(Dispatchers.IO) {
         val preUrl = buildPreSignUrl(courseId, classId, activity, uid, rcode)
+        // Referer 保持官方原签到页域名，兼容后续 stuSignajax 的权鉴校验
         lastPreSignUrl = preUrl
         Log.d(TAG, "preSign STEP1")
-        val resp1 = client.newCall(Request.Builder().url(preUrl).build()).execute()
-        val html = resp1.body?.string() ?: ""
-        Log.e(TAG, "preSign STEP1 CODE=${resp1.code} htmlLen=${html.length}")
+        val html = client.newCall(Request.Builder().url(preUrl).build()).execute().use { resp ->
+            val body = resp.body?.string() ?: ""
+            Log.d(TAG, "preSign STEP1 CODE=${resp.code} htmlLen=${body.length}")
+            body
+        }
 
         // R7：固定 delay(500) 改为 300~900ms 随机拟人延迟（应急模式 120~350ms）
         RequestPacer.humanDelay(effectiveAccountKey(), 300L, 900L)
@@ -679,7 +703,7 @@ class CxClient(
             .build()
 
         // R14：日志不再输出精确经纬度与 uid 等敏感字段
-        Log.d(TAG, "signLocation activeId=$activityId auth=${auth != null}")
+        Log.d(TAG, "signLocation activeId=$activityId face=${!faceEnc.isNullOrBlank()} auth=${auth != null}")
         val body = submitFormWithFaceConfirm(form, lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign", "signLocation activeId=$activityId")
         val result = parseSignResult(body)
         if (result == SignResult.NEED_FACE && body.isNotBlank()) {
@@ -936,61 +960,32 @@ class CxClient(
     }
 
     /**
-     * 将档案照片字节追加随机尾部后重新上传到 pan-yz，换取全新的合法 objectId 作为 currentFaceId。
+     * 将档案照片/本地参考照字节随机裁剪、旋转、调色并叠加噪声后强压缩到 ≤40KB，再追加随机尾部字节，
+     * 重新上传到 pan-yz 换取全新的合法 objectId 作为 currentFaceId。
      * 全程仅在内存中处理，不落盘、不打印；上传副本用完后清零，调用方负责清零传入的原图字节。
      */
     private suspend fun uploadFaceToPan(uid: Long, rawFace: ByteArray): String = withContext(Dispatchers.IO) {
         var uploadBytes: ByteArray? = null
         var optimizedFace: ByteArray? = null
         try {
-            val timestamp = System.currentTimeMillis().toString()
-            val nonce = Random.nextInt(1 shl 30).toString()
-            val params = sortedMapOf(
-                "appid" to PAN_FACE_APP_ID,
-                "nonce" to nonce,
-                "timestamp" to timestamp
-            )
-            val signature = md5Hex(params.entries.joinToString("") { "${it.key}#${it.value}#" } + PAN_FACE_SECRET).uppercase()
-            val url = "https://pan-yz.chaoxing.com/upload/v2".toHttpUrlOrNull()?.newBuilder()
-                ?.addQueryParameter("appid", PAN_FACE_APP_ID)
-                ?.addQueryParameter("nonce", nonce)
-                ?.addQueryParameter("timestamp", timestamp)
-                ?.addQueryParameter("signature", signature)
-                ?.build() ?: throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败：上传地址异常，请稍后重试")
-            // 强压缩到 ≤40KB 后再追加随机尾部字节改变 CRC，确保每次签到都生成新的 objectId（服务端不允许重复使用同一人脸凭证）
-            val prepared = FaceImageCompressor.compress(rawFace)
+            // 每次随机裁剪/旋转/调色并叠加噪声后强压缩到 ≤40KB，再追加随机尾部字节改变 CRC，
+            // 既保证每次生成新的 objectId，也避免多次人脸校验上传过于相似的图片触发平台环境异常。
+            val prepared = FaceReferenceStylizer.prepare(rawFace)
+                ?: FaceImageCompressor.compress(rawFace)
             Log.d(TAG, "uploadFaceToPan faceBytes ${rawFace.size}->${prepared.size}")
             if (prepared !== rawFace) optimizedFace = prepared
             val bytes = prepared.copyOf(prepared.size + 8)
-            for (i in prepared.size until bytes.size) bytes[i] = Random.nextInt(256).toByte()
+            for (i in prepared.size until bytes.size) bytes[i] = kotlin.random.Random.nextInt(256).toByte()
             uploadBytes = bytes
-            val body = okhttp3.MultipartBody.Builder().setType(okhttp3.MultipartBody.FORM)
-                .addFormDataPart("file", "face_verify.jpg", bytes.toRequestBody("image/jpeg".toMediaTypeOrNull()))
-                .addFormDataPart("puid", uid.toString())
-                .build()
-            client.newCall(
-                Request.Builder().url(url)
-                    .header("User-Agent", appUa())
-                    .header("Accept-Language", "zh_CN")
-                    .post(body)
-                    .build()
-            ).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败（HTTP ${resp.code}）")
-                }
-                val j = runCatching { JSONObject(text) }.getOrNull()
-                    ?: throw SignException(SignResult.NEED_FACE, "上传人脸校验凭证失败：返回内容异常")
-                if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
-                val oid = j.optString("objectId").takeUnless { it == "null" }.orEmpty()
-                if (oid.isBlank()) {
-                    throw SignException(
-                        SignResult.NEED_FACE,
-                        "上传人脸校验凭证失败：${panJsonMessage(j).ifBlank { "云盘未返回凭证编号" }}"
-                    )
-                }
-                oid
-            }
+            val token = getPanToken()
+            uploadToPanV1Bytes(
+                token = token,
+                puid = token.puid.ifBlank { uid.toString() },
+                bytes = bytes,
+                filename = "face_verify_${System.currentTimeMillis()}.jpg",
+                contentType = "image/jpeg",
+                failResult = SignResult.NEED_FACE
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: PanUploadBlockedException) {
@@ -1005,8 +1000,142 @@ class CxClient(
         }
     }
 
+    /** 新版 pan-yz v2 签名上传（appid + nonce + timestamp + signature），人脸与签到照片共用。 */
+    private suspend fun uploadV2ToPan(
+        uid: Long,
+        bytes: ByteArray,
+        filename: String,
+        contentType: String,
+        failResult: SignResult,
+        failLabel: String
+    ): String = withContext(Dispatchers.IO) {
+        val timestamp = System.currentTimeMillis().toString()
+        val nonce = kotlin.random.Random.nextInt(1 shl 30).toString()
+        val params = sortedMapOf(
+            "appid" to PAN_UPLOAD_APP_ID,
+            "nonce" to nonce,
+            "timestamp" to timestamp
+        )
+        val signature = md5Hex(params.entries.joinToString("") { "${it.key}#${it.value}#" } + PAN_UPLOAD_SECRET).uppercase()
+        val url = "https://pan-yz.chaoxing.com/upload/v2".toHttpUrlOrNull()?.newBuilder()
+            ?.addQueryParameter("appid", PAN_UPLOAD_APP_ID)
+            ?.addQueryParameter("nonce", nonce)
+            ?.addQueryParameter("timestamp", timestamp)
+            ?.addQueryParameter("signature", signature)
+            ?.build() ?: throw SignException(failResult, "上传${failLabel}失败：上传地址异常，请稍后重试")
+        val body = okhttp3.MultipartBody.Builder().setType(okhttp3.MultipartBody.FORM)
+            .addFormDataPart("file", filename, bytes.toRequestBody(contentType.toMediaTypeOrNull()))
+            .addFormDataPart("puid", uid.toString())
+            .build()
+        try {
+            client.newCall(
+                Request.Builder().url(url)
+                    .header("User-Agent", appUa())
+                    .header("Accept-Language", "zh_CN")
+                    .post(body)
+                    .build()
+            ).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw SignException(failResult, "上传${failLabel}失败（HTTP ${resp.code}）")
+                }
+                val j = runCatching { JSONObject(text) }.getOrNull()
+                    ?: throw SignException(failResult, "上传${failLabel}失败：返回内容异常")
+                if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
+                val oid = extractPanObjectId(j)
+                if (oid.isBlank()) {
+                    throw SignException(
+                        failResult,
+                        "上传${failLabel}失败：${panJsonMessage(j).ifBlank { "云盘未返回凭证编号" }}"
+                    )
+                }
+                oid
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PanUploadBlockedException) {
+            throw e
+        } catch (e: SignException) {
+            throw e
+        } catch (e: Exception) {
+            throw SignException(failResult, "上传${failLabel}失败：${CxHttpClient.describeError(e)}")
+        }
+    }
+
+    /**
+     * 学习通新版签到照片上传：先校验/压缩为 <50KB、最长边 <=1280、方向正确的上传图（需要时只在临时副本上压缩），
+     * 再生成扰动副本（JPEG COM / PNG tEXt / 随机尾字节），最后走上游新版 `/upload/v2` 签名上传，
+     * 失败再回退旧 `/upload?_from=mobilelearn`（两条链路复用同一份扰动后字节）。
+     * 全程不改动本地图库原图，避免云盘按内容/CRC 秒传回旧 objectId 触发“签到环境异常”。
+     */
+    suspend fun uploadFreshSignPhoto(
+        uid: Long,
+        sourceFile: File,
+        preferredName: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val compressed = SignPhotoUploadCompressor.prepare(sourceFile)
+        val compressedBytes = compressed.file.length()
+        val payload = try {
+            SignPhotoPerturber.prepare(compressed.file, preferredName)
+        } finally {
+            compressed.close()
+        }
+        Log.d(
+            TAG,
+            "uploadFreshSignPhoto original=${compressed.originalBytes}B compressed=${compressedBytes}B " +
+                "payload=${payload.bytes.size}B ext=${payload.ext}"
+        )
+        var v2Error: Throwable? = null
+        try {
+            return@withContext uploadV2ToPan(
+                uid = uid,
+                bytes = payload.bytes,
+                filename = payload.filename,
+                contentType = payload.contentType,
+                failResult = SignResult.NEED_PHOTO,
+                failLabel = "签到照片"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RiskGuardPausedException) {
+            throw e
+        } catch (e: PanUploadBlockedException) {
+            v2Error = e
+        } catch (e: SignException) {
+            v2Error = e
+        } catch (e: Exception) {
+            v2Error = e
+        }
+        var v1Error: Throwable? = null
+        try {
+            val pan = getPanToken()
+            val puid = pan.puid.ifBlank { uid.toString() }
+            return@withContext uploadToPanV1Bytes(
+                token = pan,
+                puid = puid,
+                bytes = payload.bytes,
+                filename = payload.filename,
+                contentType = payload.contentType
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RiskGuardPausedException) {
+            throw e
+        } catch (e: PanUploadBlockedException) {
+            v1Error = e
+        } catch (e: Exception) {
+            v1Error = e
+        }
+        if (v2Error is PanUploadBlockedException) throw v2Error
+        if (v1Error is PanUploadBlockedException) throw v1Error
+        val reason = (v1Error?.message ?: v2Error?.message ?: "云盘未返回凭证编号")
+            .takeIf { it.isNotBlank() }
+            ?: "云盘未返回凭证编号"
+        throw SignException(SignResult.NEED_PHOTO, "上传签到照片失败：$reason")
+    }
+
     /** 取当前账号档案照片的旧 objectId（来自 passport 档案照片配置） */
-    private suspend fun fetchArchiveFaceObjectId(): String? = withContext(Dispatchers.IO) {
+    private suspend fun fetchArchiveFaceObjectId(uid: Long): String? = withContext(Dispatchers.IO) {
         try {
             val url = "https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc?DB_STRATEGY=DEFAULT"
             val body = client.newCall(
@@ -1084,25 +1213,39 @@ class CxClient(
         }
 
     /**
-     * 准备人脸识别签到凭证：服务端会校验当前人脸与账号档案照片的 1:1 相似度，并要求 currentFaceId 为
+     * 准备人脸识别签到凭证：服务端会校验当前人脸与账号人脸信息的 1:1 相似度，并要求 currentFaceId 为
      * 每次新上传到 pan-yz 的合法 objectId（直接使用旧 objectId 或占位值会触发“签到环境异常”）。
-     * 这里仅在内存中读取账号自己的档案照片，强压缩为 ≤40KB 小图后重新上传，不采集摄像头、不落盘、不打印人脸信息。
+     * 优先读取账号档案照；新版账号 oldObjectId 为空或下载失败时，回退到按账号保存的本地人脸参考照。
+     * 仅在内存中生成随机扰动小图后上传，不采集摄像头、不落盘、不打印人脸信息。
      */
     private suspend fun prepareFaceCredential(activeId: Long, uid: Long): FaceSignInfo {
         val auth = ensureLocationAuth()
             ?: throw SignException(SignResult.NEED_FACE, "无法获取设备校验信息，暂时无法自动完成人脸校验，请稍后重试")
-        val archiveId = fetchArchiveFaceObjectId()?.takeIf { it.isNotBlank() }
-            ?: throw SignException(SignResult.NEED_FACE, "未获取到账号档案照片，请先在官方学习通完成人脸信息采集后重试")
-        val archiveBytes = downloadArchiveFaceImage(archiveId)
-            ?: throw SignException(SignResult.NEED_FACE, "获取账号档案照片失败，请检查网络后重试")
+        val archiveId = fetchArchiveFaceObjectId(uid)?.takeIf { it.isNotBlank() }
+        val archiveBytes = archiveId?.let { downloadArchiveFaceImage(it) }
+        // 新版学习通完成人脸采集后 collectionfilephotoEnc 的 oldObjectId 可能为空：
+        // 优先账号档案照，取不到时回退到「设置 → 人脸校验参考照」里按账号保存的本人正脸照。
+        val referenceBytes = if (archiveBytes == null) {
+            CxApp.instance.faceRefs.readRandom(effectiveAccountKey())
+        } else null
+        Log.d(TAG, "prepareFaceCredential archive=${archiveId != null} archiveLoaded=${archiveBytes != null} refLoaded=${referenceBytes != null}")
+        val faceBytes = archiveBytes ?: referenceBytes
+        if (faceBytes == null) {
+            val message = if (archiveId != null) {
+                "获取账号档案照片失败，请检查网络后重试；也可在「设置 → 人脸校验参考照」选择本人正脸照片"
+            } else {
+                "未获取到账号档案照片，请到「设置 → 人脸校验参考照」选择本人正脸照片（或在官方学习通完成人脸采集后重试）"
+            }
+            throw SignException(SignResult.NEED_FACE, message)
+        }
         try {
             val objectId = try {
-                uploadFaceToPan(uid, archiveBytes)
+                uploadFaceToPan(uid, faceBytes)
             } catch (e: PanUploadBlockedException) {
-                // 云盘未实名认证 / 上传额度受限时，退回用档案照片原 objectId 尝试换取本轮 faceEnc；
+                // 云盘未实名认证 / 上传额度受限时，若有档案照片原 objectId 则退回尝试换取本轮 faceEnc；
                 // 若服务端拒绝，则把明确的实名认证指引交给调用方，而不是吞成笼统的“稍后重试”。
-                val fallback = runCatching { requestFaceEnc(activeId, archiveId, auth) }.getOrNull()
-                if (fallback != null && fallback.enc.isNotBlank()) {
+                val fallback = archiveId?.let { runCatching { requestFaceEnc(activeId, it, auth) }.getOrNull() }
+                if (archiveId != null && fallback != null && fallback.enc.isNotBlank()) {
                     return FaceSignInfo(archiveId, fallback.enc, fallback.code)
                 }
                 throw SignException(SignResult.NEED_FACE, "上传人脸校验失败：${e.message}")
@@ -1110,7 +1253,7 @@ class CxClient(
             val result = requestFaceEnc(activeId, objectId, auth)
             return FaceSignInfo(objectId, result.enc, result.code)
         } finally {
-            archiveBytes.fill(0)
+            faceBytes.fill(0)
         }
     }
 
@@ -1120,8 +1263,7 @@ class CxClient(
         add("currentFaceId", faceObjectId.orEmpty())
         add("ifCFP", if (!faceEnc.isNullOrBlank()) "1" else "0")
         add("faceEnc", faceEnc.orEmpty())
-        add("faceCode", faceCode.orEmpty())
-        add("faceEncAid", "")
+        if (!faceCode.isNullOrBlank()) add("faceCode", faceCode)
         add("faceFailConfirmed", "0")
     }
 
@@ -1257,7 +1399,9 @@ class CxClient(
         activityId: Long, uid: Long, fid: String, realname: String, objectId: String,
         courseId: String = "", classId: String = "", validate: String? = null,
         location: SignLocation? = null,
-        faceObjectId: String? = null, faceEnc: String? = null, faceCode: String? = null
+        faceObjectId: String? = null, faceEnc: String? = null, faceCode: String? = null,
+        /** 照片可现场重传时，首次失败先不上报全局风控，交由上层换新 objectId 重试一次再决定。 */
+        reportRiskOnFailure: Boolean = true
     ): SignResult = withContext(Dispatchers.IO) {
         val referer = lastPreSignUrl ?: "https://mobilelearn.chaoxing.com/newsign/preSign"
         val normalized = location?.let { loc ->
@@ -1295,7 +1439,7 @@ class CxClient(
         if (body.trim().equals("false", ignoreCase = true)) {
             throw SignException(SignResult.UNKNOWN, "服务端未接受本次拍照签到，请确认活动仍在进行后重试")
         }
-        val result = parseSignResult(body)
+        val result = parseSignResult(body, reportRiskOnFailure = reportRiskOnFailure)
         if ((result == SignResult.NEED_FACE || result == SignResult.LOCATION_OUT_OF_RANGE ||
                 result == SignResult.NEED_LOCATION) && body.isNotBlank()) throw SignException(result, body)
         result
@@ -2088,7 +2232,7 @@ class CxClient(
             Log.d(TAG, "groupPreStuSign PC activeId=$activeId CODE=${pcResp?.code} htmlLen=${html.length}")
 
             // 群签详情接口能直接给出 otherId / ifPhoto，比从 HTML 猜类型更可靠（位置签到必备）
-            val detailJson = runCatching {
+            val detailBody = runCatching {
                 val resp = client.newCall(
                     Request.Builder()
                         .url("https://mobilelearn.chaoxing.com/sign/getSignDetail?id=$activeId")
@@ -2097,12 +2241,13 @@ class CxClient(
                         .build()
                 ).execute()
                 val b = resp.body?.string()
-                if (resp.code == 200 && !b.isNullOrBlank() && b.trim() != "null") JSONObject(b) else null
+                if (resp.code == 200 && !b.isNullOrBlank() && b.trim() != "null") b else null
             }.getOrNull()
-            val detailOtherId = detailJson?.optInt("otherId", -1)?.takeIf { it >= 0 }
-            val detailIsPhoto = detailJson?.optInt("ifPhoto", 0) == 1
-            // 群签详情里直接下发签到码 / 手势码（手势签到为 1~9 轨迹，如 "1478963"）
-            val detailSignCode = detailJson?.optString("signCode")
+            val detailOtherId = GroupSignType.parseOtherId(detailBody)
+            // 群签名详情可能只给 otherId=0 而不下发 ifPhoto；页面拍照标记由下面与详情取“或”兜底
+            val detailIsPhoto = GroupSignType.isPhotoDetail(detailBody)
+            val detailSignCode = GroupSignType.unwrapDetail(detailBody)?.get("signCode")
+                ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
                 ?.takeUnless { it.isBlank() || it == "null" }?.trim().orEmpty()
             Log.e(TAG, "groupPreStuSign detail activeId=$activeId otherId=$detailOtherId ifPhoto=$detailIsPhoto hasSignCode=${detailSignCode.isNotBlank()}")
 
@@ -2115,8 +2260,6 @@ class CxClient(
             val hasSubmit = html.contains("stuSignajax") || html.contains("stuSign")
             val typeMatch = Regex("""if\(\(?(\d+)==\d+""").find(html)
             val type = typeMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            val isPhoto = Regex("""input\s+type="file"""", RegexOption.IGNORE_CASE).containsMatchIn(html) ||
-                html.contains("拍照") || html.contains("上传照片")
             val isLocation = detectGroupLocationSign(html, type)
 
             // 回退：PC 端失败、需要登录，或 PC 页面里根本没有提交入口（位置签到常见）时，试 App 端
@@ -2136,11 +2279,10 @@ class CxClient(
                     ?.replace(Regex("<[^>]+>"), "")?.replace(Regex("\\s+"), " ")?.trim()
                 val appHas = appHtml.contains("stuSignajax")
                 val appType = Regex("""if\(\(?(\d+)==\d+""").find(appHtml)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val appPhoto = Regex("""input\s+type="file"""", RegexOption.IGNORE_CASE).containsMatchIn(appHtml) ||
-                    appHtml.contains("拍照") || appHtml.contains("上传照片")
                 val appLocation = detectGroupLocationSign(appHtml, appType)
                 val effType = detailOtherId ?: appType
-                val effPhoto = if (detailOtherId != null) detailIsPhoto else appPhoto
+                // 详情缺少 ifPhoto/ifphoto 或 otherId=0 时，必须保留页面识别出的拍照签到标记
+                val effPhoto = GroupSignType.isPhotoRequired(detailBody, appHtml)
                 val effLocation = if (detailOtherId != null) detailOtherId == 4 else appLocation
                 Log.e(TAG, "groupPreStuSign APP result: canSubmit=$appHas type=$effType isPhoto=$effPhoto isLocation=$effLocation")
                 return@withContext GroupPreResult(
@@ -2150,7 +2292,7 @@ class CxClient(
             }
 
             val effType = detailOtherId ?: type
-            val effPhoto = if (detailOtherId != null) detailIsPhoto else isPhoto
+            val effPhoto = GroupSignType.isPhotoRequired(detailBody, html)
             val effLocation = if (detailOtherId != null) detailOtherId == 4 else isLocation
             GroupPreResult(
                 statusContent = st, canSubmit = hasSubmit, type = effType, isPhoto = effPhoto,
@@ -2171,7 +2313,8 @@ class CxClient(
         objectId: String? = null,
         photoResult: String? = null,
         fid: String = "0",
-        signCode: String? = null
+        signCode: String? = null,
+        reportRiskOnFailure: Boolean = true
     ): SignResult = withContext(Dispatchers.IO) {
         val normalized = location?.let { loc ->
             runCatching { SignLocation.fromInput(loc.latitude, loc.longitude, loc.text) }
@@ -2219,7 +2362,8 @@ class CxClient(
                         .post(form)
                         .build()
                 ).execute().body?.string() ?: ""
-                return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
+                return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN
+                else parseSignResult(body, reportRiskOnFailure = reportRiskOnFailure)
             }
             val formBuilder = FormBody.Builder()
                 .add("activeId", activeId)
@@ -2237,7 +2381,8 @@ class CxClient(
             val body = client.newCall(
                 Request.Builder().url(url).post(form).build()
             ).execute().body?.string() ?: ""
-            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN else parseSignResult(body)
+            return@withContext if (body.equals("false", ignoreCase = true)) SignResult.UNKNOWN
+            else parseSignResult(body, reportRiskOnFailure = reportRiskOnFailure)
         }
 
         // 位置签到：新版群签页面同样要求 POST + locationResult 签名鉴权，
@@ -2340,134 +2485,63 @@ class CxClient(
         PanToken(token, puid)
     }
 
-    /** 诊断：查云盘根目录有没有叫 0.jpg/0.png 的文件，以及它的 objectId */
-    suspend fun findSignPhotoObjectId(token: PanToken, puid: String): String? = withContext(Dispatchers.IO) {
-        val url = "https://pan-yz.chaoxing.com/api/getMyDirAndFiles?puid=$puid&fldid=&page=1&size=100&addrec=0&showCollect=1&_token=${token.token}"
-        // R14：日志不再输出带 _token 的完整 URL 与响应正文
-        Log.d(TAG, "listPan request")
-        val resp = client.newCall(Request.Builder().url(url).build()).execute()
-        val body = resp.body?.string() ?: "{}"
-        Log.d(TAG, "listPan CODE=${resp.code} len=${body.length}")
-        val j = JSONObject(body)
-        val data = j.optJSONArray("data") ?: return@withContext null
-        for (i in 0 until data.length()) {
-            val f = data.getJSONObject(i)
-            val name = f.optString("name")
-            val oid = f.optString("objectId").ifBlank { f.optString("objectid") }
-            Log.e(TAG, "listPan file[$i]: nameLen=${name.length} objectIdLen=${oid.length}")
-            if (name == "0.jpg" || name == "0.png") {
-                Log.e(TAG, "listPan FOUND sign photo! nameLen=${name.length}")
-                return@withContext oid
-            }
+    /** 旧版 `/upload?_from=mobilelearn` 字节上传；新签到照片仅作为 v2 失败时的兜底，并跳过额外限额预检请求。 */
+    private suspend fun uploadToPanV1Bytes(
+        token: PanToken,
+        puid: String,
+        bytes: ByteArray,
+        filename: String,
+        contentType: String,
+        failResult: SignResult = SignResult.NEED_PHOTO
+    ): String = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            throw SignException(failResult, "待上传照片文件不存在或为空，请重新选择照片")
         }
-        null
-    }
-
-    /**
-     * 上传前检查云盘限额（与学习通网页云盘 pan_page.html 的 opt/getLimitFlow 字段一致）：
-     * - uploadFlag=false：云盘当前禁止上传；
-     * - filesize：允许的最大单文件字节数（未实名认证账号返回 0），file 超过即拦截；
-     * - limitmsg：拒绝时的提示文案。
-     * 查询本身失败（网络/非 JSON/非 200）时不阻断，继续走正常上传由服务端裁决。
-     */
-    private suspend fun preflightPanUploadLimit(token: PanToken, sizeBytes: Long) {
-        val limitJson = try {
-            val url = "https://pan-yz.chaoxing.com/opt/getLimitFlow?_token=" +
-                java.net.URLEncoder.encode(token.token, "UTF-8")
-            client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
-                if (!resp.isSuccessful) return
-                val body = resp.body?.string().orEmpty()
-                JSONObject(body)
+        val reqBody = bytes.toRequestBody(contentType.toMediaTypeOrNull())
+        val multipart = okhttp3.MultipartBody.Builder().setType(okhttp3.MultipartBody.FORM)
+            .addFormDataPart("puid", puid)
+            .addFormDataPart("_token", token.token)
+            .addFormDataPart("file", filename, reqBody)
+            .build()
+        val url = "https://pan-yz.chaoxing.com/upload?_from=mobilelearn"
+        Log.d(TAG, "uploadToPan request size=${bytes.size}")
+        // 上传 POST 非幂等：不能对 IOException 盲目重试，否则“服务端已接收但响应超时”会生成重复云盘文件。
+        // 单次尝试；网络/响应异常直接失败，由用户或下一次任务重新发起。
+        val body: String = try {
+            client.newCall(
+                Request.Builder()
+                    .url(url)
+                    .post(multipart)
+                    .build()
+            ).execute().use { resp ->
+                Log.d(TAG, "uploadToPan CODE=${resp.code}")
+                if (!resp.isSuccessful) {
+                    throw SignException(failResult, "云盘上传失败（HTTP ${resp.code}）")
+                }
+                resp.body?.string() ?: "{}"
             }
-        } catch (e: CancellationException) {
+        } catch (e: SignException) {
             throw e
         } catch (e: RiskGuardPausedException) {
+            // 必须原样抛出，不能被下面的 IOException/Exception 分支包装成普通失败。
             throw e
-        } catch (_: Exception) {
-            // 查询本身失败（网络/非 JSON/非 200）时不阻断，继续走正常上传由服务端裁决。
-            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw SignException(failResult, "云盘上传失败：${CxHttpClient.describeError(e)}")
         }
-        if (!limitJson.optBoolean("uploadFlag", true)) {
-            val msg = limitJson.optString("limitmsg").orEmpty().trim()
-            // 保持与文件超限一致的受限异常语义，让调用方走已保存照片凭证兜底；无旧凭证时再展示该提示。
-            throw PanUploadBlockedException(msg.ifBlank { "云盘当前限制上传，请稍后再试" })
+        val j = runCatching { JSONObject(body) }.getOrNull()
+            ?: throw SignException(failResult, "云盘上传失败：返回内容异常")
+        if (!j.optBoolean("result")) {
+            if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
+            throw SignException(failResult, panJsonMessage(j).ifBlank { "云盘上传失败" })
         }
-        val limit = limitJson.optLong("filesize", -1L)
-        if (limit < 0L) return
-        if (sizeBytes > limit) {
-            val msg = limitJson.optString("limitmsg").orEmpty()
-            if (limit == 0L || msg.contains("实名") || msg.contains("大小或数量")) {
-                throw PanUploadBlockedException(panBlockedMessage())
-            }
-            throw SignException(
-                SignResult.UNKNOWN,
-                msg.ifBlank { "照片大小超出云盘单文件限制（上限 ${limit / 1024L} KB）" }
-            )
+        val oid = extractPanObjectId(j)
+        if (oid.isBlank()) {
+            throw SignException(failResult, "云盘上传失败：未返回文件凭证")
         }
+        oid
     }
-
-    suspend fun uploadToPan(token: PanToken, puid: String, file: File, filename: String): String =
-        withContext(Dispatchers.IO) {
-            val length = file.length()
-            if (!file.exists() || length <= 0L) {
-                throw SignException(SignResult.UNKNOWN, "待上传照片文件不存在或为空，请重新选择照片")
-            }
-            if (length > MAX_SIGN_PHOTO_UPLOAD_BYTES) {
-                throw SignException(
-                    SignResult.UNKNOWN,
-                    "照片文件过大（${length / 1024L} KB，上限 ${MAX_SIGN_PHOTO_UPLOAD_BYTES / 1024L / 1024L} MB），请重新选择照片"
-                )
-            }
-            preflightPanUploadLimit(token, length)
-            val mediaType = when (filename.substringAfterLast('.', "jpg").lowercase()) {
-                "png" -> "image/png"
-                "webp" -> "image/webp"
-                else -> "image/jpeg"
-            }.toMediaTypeOrNull()
-            val reqBody = file.asRequestBody(mediaType)
-            val multipart = okhttp3.MultipartBody.Builder()
-                .setType(okhttp3.MultipartBody.FORM)
-                .addFormDataPart("puid", puid)
-                .addFormDataPart("_token", token.token)
-                .addFormDataPart("file", filename, reqBody)
-                .build()
-            val url = "https://pan-yz.chaoxing.com/upload?_from=mobilelearn"
-            Log.d(TAG, "uploadToPan request size=$length")
-            // 上传 POST 非幂等：不能对 IOException 盲目重试，否则“服务端已接收但响应超时”会生成重复云盘文件。
-            // 单次尝试；网络/响应异常直接失败，由用户或下一次任务重新发起。
-            val body: String = try {
-                client.newCall(
-                    Request.Builder()
-                        .url(url)
-                        .post(multipart)
-                        .build()
-                ).execute().use { resp ->
-                    Log.d(TAG, "uploadToPan CODE=${resp.code}")
-                    if (!resp.isSuccessful) {
-                        throw SignException(SignResult.UNKNOWN, "云盘上传失败（HTTP ${resp.code}）")
-                    }
-                    resp.body?.string() ?: "{}"
-                }
-            } catch (e: SignException) {
-                throw e
-            } catch (e: RiskGuardPausedException) {
-                // 必须原样抛出，不能被下面的 IOException/Exception 分支包装成普通失败。
-                throw e
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw SignException(SignResult.UNKNOWN, "云盘上传失败：${CxHttpClient.describeError(e)}")
-            }
-            val j = runCatching { JSONObject(body) }.getOrNull()
-                ?: throw SignException(SignResult.UNKNOWN, "云盘上传失败：返回内容异常")
-            if (!j.optBoolean("result")) {
-                if (isPanUploadBlocked(j)) throw PanUploadBlockedException(panBlockedMessage())
-                throw SignException(SignResult.UNKNOWN, panJsonMessage(j).ifBlank { "云盘上传失败" })
-            }
-            j.optString("objectId").takeUnless { it == "null" }.orEmpty().ifBlank {
-                throw SignException(SignResult.UNKNOWN, "云盘上传失败：未返回文件凭证")
-            }
-        }
 
     // ---------- 统一分发 ----------
 
@@ -2478,6 +2552,8 @@ class CxClient(
         val realname: String,
         val location: SignLocation? = null,
         val objectId: String? = null,
+        /** 本地图库照片路径：新版流程在 preSign 之后用它现场生成扰动副本并上传，拿到全新 objectId。 */
+        val photoLocalPath: String? = null,
         val signCode: String? = null,
         val qrEnc: String? = null,
         val qrCode: String? = null,
@@ -2589,19 +2665,99 @@ class CxClient(
 
         return when {
             ctx.activity.ifPhoto == 1 -> {
-                val objectId = ctx.objectId
-                    ?: throw SignException(SignResult.NEED_PHOTO, "拍照签到需要上传照片")
                 val needsLocation = ctx.activity.photoRequiresLocation
                 val loc = if (needsLocation) {
                     ctx.location ?: throw SignException(SignResult.NEED_LOCATION, "该拍照签到同时要求位置，请先选择签到地点")
                 } else ctx.location
-                val result = withFaceRetry({ face ->
-                    retryWithCaptcha { v ->
-                        signPhoto(ctx.activity.id, ctx.uid, ctx.fid, ctx.realname, objectId,
-                            courseId = ctx.courseId, classId = ctx.classId, validate = v, location = loc,
-                            faceObjectId = face?.objectId, faceEnc = face?.enc, faceCode = face?.code)
+                val localFile = ctx.photoLocalPath?.trim()?.takeIf { it.isNotBlank() }
+                    ?.let { File(it) }
+                    ?.takeIf { it.exists() && it.length() > 0L }
+                var objectId = ctx.objectId?.trim().orEmpty()
+                var uploadFailure: Throwable? = null
+                suspend fun uploadFresh(attemptFile: File, tag: String): String {
+                    val ext = if (attemptFile.absolutePath.endsWith(".png", ignoreCase = true)) "png" else "jpg"
+                    return uploadFreshSignPhoto(
+                        uid = ctx.uid,
+                        sourceFile = attemptFile,
+                        preferredName = "sign_${ctx.activity.id}_${tag}_${System.currentTimeMillis()}.$ext"
+                    )
+                }
+                // 新版顺序：preSign 之后、stuSignajax 之前，才从本地原图生成扰动副本上传拿新 objectId
+                if (localFile != null) {
+                    try {
+                        objectId = uploadFresh(localFile, "1")
+                        Log.d(TAG, "handleCourseSign photo fresh upload ok oidLen=${objectId.length}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: RiskGuardPausedException) {
+                        throw e
+                    } catch (e: PanUploadBlockedException) {
+                        uploadFailure = e
+                    } catch (e: SignException) {
+                        uploadFailure = e
                     }
-                }, { it == SignResult.NEED_FACE })
+                }
+                if (objectId.isBlank()) {
+                    // 无法现场上传且没有历史凭证可用时，保留明确失败文案
+                    throw uploadFailure ?: SignException(SignResult.NEED_PHOTO, "拍照签到需要上传照片")
+                }
+                val canRetryFresh = localFile != null
+                suspend fun submitOnce(oid: String, reportRiskOnFailure: Boolean): SignResult =
+                    withFaceRetry({ face ->
+                        retryWithCaptcha { v ->
+                            signPhoto(
+                                ctx.activity.id, ctx.uid, ctx.fid, ctx.realname, oid,
+                                courseId = ctx.courseId, classId = ctx.classId, validate = v, location = loc,
+                                faceObjectId = face?.objectId, faceEnc = face?.enc, faceCode = face?.code,
+                                reportRiskOnFailure = reportRiskOnFailure
+                            )
+                        }
+                    }, { it == SignResult.NEED_FACE })
+
+                // 首次提交：本地有可重传原图时先抑制全局风控，给“换新 objectId 重试一次”机会
+                var firstResult: SignResult? = null
+                var firstThrowable: SignException? = null
+                try {
+                    firstResult = submitOnce(objectId, reportRiskOnFailure = !canRetryFresh)
+                } catch (e: SignException) {
+                    if (!canRetryFresh || (e.result != SignResult.ENVIRONMENT_ERROR &&
+                            e.result != SignResult.NEED_PHOTO && e.result != SignResult.UNKNOWN)) {
+                        throw e
+                    }
+                    firstThrowable = e
+                }
+                val retryable = firstResult == SignResult.ENVIRONMENT_ERROR ||
+                    firstResult == SignResult.NEED_PHOTO || firstResult == SignResult.UNKNOWN
+                var finalResult = firstResult
+                if (canRetryFresh && (retryable || firstThrowable != null)) {
+                    Log.w(TAG, "handleCourseSign photo credential failed result=${firstResult ?: firstThrowable?.result}, retry fresh once")
+                    val retryObjectId = try {
+                        uploadFresh(localFile!!, "2")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: RiskGuardPausedException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!retryObjectId.isNullOrBlank()) {
+                        finalResult = submitOnce(retryObjectId, reportRiskOnFailure = true)
+                    } else if (firstResult == null && firstThrowable != null) {
+                        if (firstThrowable.result == SignResult.ENVIRONMENT_ERROR) {
+                            reportRisk(firstThrowable.result, "拍照签到换新照片凭证失败")
+                        }
+                        throw firstThrowable
+                    } else if (firstResult == SignResult.ENVIRONMENT_ERROR) {
+                        reportRisk(firstResult, "拍照签到换新照片凭证失败")
+                    }
+                } else if (canRetryFresh && firstResult != null &&
+                    firstResult != SignResult.ENVIRONMENT_ERROR &&
+                    RiskSignalClassifier.isGuardSignal(firstResult)) {
+                    // 非照片凭证类风控（限制访问/版本门等）首次被抑制时要补报
+                    reportRisk(firstResult, null)
+                }
+                val result = finalResult ?: throw (firstThrowable
+                    ?: SignException(SignResult.UNKNOWN, "拍照签到失败"))
                 confirmIfSuccess(result, ctx, classId)
             }
             ctx.activity.otherId == 4 -> {
@@ -2735,7 +2891,19 @@ private fun isPanUploadBlocked(j: JSONObject): Boolean {
 
 private fun panBlockedMessage(): String =
     "学习通账号未完成实名认证，云盘拒绝上传（已上传文件总大小或数量超过限制）。" +
-        "请打开学习通 →「我」→「云盘」按提示完成实名认证后再试；认证前可继续用已保存的照片凭证签到。"
+        "请打开学习通 →「我」→「云盘」按提示完成实名认证后再试；未实名情况下新版拍照签到可能无法生成新凭证。"
+
+/** 兼容顶层 objectId、data.objectId、data.objectid 等不同云盘返回结构。 */
+private fun extractPanObjectId(j: JSONObject): String {
+    fun pick(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val a = obj.optString("objectId").takeUnless { it == "null" }.orEmpty()
+        if (a.isNotBlank()) return a.trim()
+        val b = obj.optString("objectid").takeUnless { it == "null" }.orEmpty()
+        return b.trim()
+    }
+    return pick(j).ifBlank { pick(j.optJSONObject("data")) }
+}
 
 data class PanToken(val token: String, val puid: String)
 

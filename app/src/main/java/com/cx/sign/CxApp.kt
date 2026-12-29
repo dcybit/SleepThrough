@@ -4,6 +4,7 @@ import android.app.Application
 import com.cx.sign.data.AccountCookieStore
 import com.cx.sign.data.CxDatabase
 import com.cx.sign.data.DataStoreCookieStore
+import com.cx.sign.data.FaceReferenceStore
 import com.cx.sign.data.LocalGalleryStore
 import com.cx.sign.data.SettingsStore
 import com.cx.sign.network.CxClient
@@ -18,6 +19,7 @@ class CxApp : Application() {
     lateinit var db: CxDatabase
     lateinit var cookieStore: DataStoreCookieStore
     lateinit var gallery: LocalGalleryStore
+    lateinit var faceRefs: FaceReferenceStore
 
     override fun onCreate() {
         super.onCreate()
@@ -25,6 +27,7 @@ class CxApp : Application() {
         settings = SettingsStore(this)
         db = CxDatabase.get(this)
         gallery = LocalGalleryStore(this)
+        faceRefs = FaceReferenceStore(this)
         cookieStore = DataStoreCookieStore(settings)
         CxHttpClient.setCookieStore(cookieStore)
         DeviceIdentity.init(this, settings)

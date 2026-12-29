@@ -6,10 +6,6 @@ import kotlin.random.Random
 internal const val AUTO_POLL_MIN_EXTRA_MS = 1_000L
 internal const val AUTO_POLL_MAX_EXTRA_MS = 15_000L
 
-/** 非应急模式下临时失败仍按用户设置间隔等待；这两个常量仅保留用于兼容旧记录/展示。 */
-internal const val AUTO_TRANSIENT_BACKOFF_BASE_MS = 3_000L
-internal const val AUTO_TRANSIENT_BACKOFF_MAX_MS = 15_000L
-
 /** 自动签到页每轮在用户设定间隔基础上额外附加的随机延迟：1~15 秒（含两端）。 */
 internal fun randomAutoPollExtraMs(): Long =
     Random.nextLong(AUTO_POLL_MIN_EXTRA_MS, AUTO_POLL_MAX_EXTRA_MS + 1)
@@ -63,8 +59,6 @@ class IndependentRefreshScheduler(
     val currentOccurrence: String? get() = occurrence
     val nextCourseAt: Long? get() = courseNextAt
     val nextGroupAt: Long? get() = groupNextAt
-    val nextCourseIntervalSec: Int get() = courseIntervalSec
-    val nextGroupIntervalSec: Int get() = groupIntervalSec
 
     fun reset() {
         occurrence = null

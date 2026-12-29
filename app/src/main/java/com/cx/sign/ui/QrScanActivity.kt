@@ -41,13 +41,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import android.animation.ValueAnimator
-import com.cx.sign.network.QrCodePayload
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
+import com.cx.sign.util.QrFrameDecoder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -498,9 +492,18 @@ class QrScanActivity : ComponentActivity() {
         if (sizes.isEmpty()) return Size(1280, 720)
         val landscape = sizes.filter { it.width >= it.height }
         val pool = if (landscape.isNotEmpty()) landscape else sizes
-        return pool.minByOrNull { size ->
-            kotlin.math.abs(size.width - 1280) + kotlin.math.abs(size.height - 720)
-        } ?: Size(1280, 720)
+        // 优先 16:9 且不超过 1920x1080 的最大分辨率：远处的屏幕二维码模块更多、更容易识别，
+        // 同时限制在 1080p 内，避免解码耗时和内存占用过高。
+        val preferred = pool.filter { size ->
+            val longSide = maxOf(size.width, size.height)
+            val shortSide = minOf(size.width, size.height)
+            val ratio = longSide.toFloat() / shortSide.coerceAtLeast(1)
+            longSide <= 1920 && shortSide <= 1080 && ratio in 1.55f..1.9f
+        }
+        return preferred.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: pool.minByOrNull { size ->
+                kotlin.math.abs(size.width - 1280) + kotlin.math.abs(size.height - 720)
+            } ?: Size(1280, 720)
     }
 
     /**
@@ -538,14 +541,14 @@ class QrScanActivity : ComponentActivity() {
         } ?: return
         try {
             val now = SystemClock.elapsedRealtime()
-            if (finishedResult || decoding.get() || now - lastDecodeRequestAt < 160L) return
+            if (finishedResult || decoding.get() || now - lastDecodeRequestAt < 120L) return
             lastDecodeRequestAt = now
             val frame = extractGrayFrame(image) ?: return
             if (!decoding.compareAndSet(false, true)) return
             scanExecutor.execute {
                 try {
                     val text = decodeQr(frame)
-                    if (!text.isNullOrBlank() && resumed && QrCodePayload.parse(text) != null && !finishedResult) {
+                    if (!text.isNullOrBlank() && resumed && !finishedResult) {
                         mainHandler.post { deliverResult(text) }
                     }
                 } finally {
@@ -596,65 +599,8 @@ class QrScanActivity : ComponentActivity() {
         return GrayFrame(out, width, height)
     }
 
-    private fun rotateGray(frame: GrayFrame, degrees: Int): GrayFrame {
-        val w = frame.width
-        val h = frame.height
-        val src = frame.data
-        return when (((degrees % 360) + 360) % 360) {
-            90 -> {
-                val out = ByteArray(w * h)
-                val nw = h
-                for (y in 0 until h) {
-                    val row = y * w
-                    for (x in 0 until w) {
-                        out[x * nw + (h - 1 - y)] = src[row + x]
-                    }
-                }
-                GrayFrame(out, h, w)
-            }
-            180 -> {
-                val out = ByteArray(w * h)
-                for (i in 0 until w * h) out[w * h - 1 - i] = src[i]
-                GrayFrame(out, w, h)
-            }
-            270 -> {
-                val out = ByteArray(w * h)
-                val nw = h
-                for (y in 0 until h) {
-                    val row = y * w
-                    for (x in 0 until w) {
-                        out[(w - 1 - x) * nw + y] = src[row + x]
-                    }
-                }
-                GrayFrame(out, h, w)
-            }
-            else -> frame
-        }
-    }
-
-    private fun decodeQr(frame: GrayFrame): String? {
-        val angle = ((sensorOrientation % 360) + 360) % 360
-        val candidates = linkedSetOf(angle, (360 - angle) % 360)
-        val hints = mapOf<DecodeHintType, Any>(
-            DecodeHintType.TRY_HARDER to true,
-            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)
-        )
-        for (degrees in candidates) {
-            val rotated = rotateGray(frame, degrees)
-            val source = PlanarYUVLuminanceSource(
-                rotated.data, rotated.width, rotated.height,
-                0, 0, rotated.width, rotated.height, false
-            )
-            val binary = BinaryBitmap(HybridBinarizer(source))
-            val text = try {
-                QRCodeReader().decode(binary, hints).text
-            } catch (_: Exception) {
-                null
-            }
-            if (!text.isNullOrBlank()) return text
-        }
-        return null
-    }
+    private fun decodeQr(frame: GrayFrame): String? =
+        QrFrameDecoder.decodeYuvFrame(frame.data, frame.width, frame.height, sensorOrientation)
 
     private fun deliverResult(text: String) {
         if (finishedResult || isFinishing || !resumed) return

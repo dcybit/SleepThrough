@@ -104,9 +104,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.cx.sign.CxApp
-import com.cx.sign.data.AccountState
-import com.cx.sign.data.GalleryCloudUpload
-import com.cx.sign.data.GalleryCloudUploadManager
 import com.cx.sign.data.GalleryImportResult
 import com.cx.sign.data.LocalGalleryAlbum
 import com.cx.sign.data.LocalGalleryImage
@@ -177,74 +174,8 @@ private fun GalleryHomeScreen(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<LocalGalleryImage?>(null) }
 
-    // 当前账号 + 图库图片的云盘预上传映射（objectId 复用）
-    val account by CxApp.instance.settings.state.collectAsState(initial = AccountState())
-    var cloudUploads by remember { mutableStateOf<Map<String, GalleryCloudUpload>>(emptyMap()) }
-    var cloudUploading by remember { mutableStateOf(false) }
-    var cloudProgressDone by remember { mutableStateOf(0) }
-    var cloudProgressTotal by remember { mutableStateOf(0) }
-    var cloudReloadTick by remember { mutableStateOf(0) }
-    LaunchedEffect(account.phone, state.images, cloudReloadTick) {
-        cloudUploads = if (account.phone.isBlank()) {
-            emptyMap()
-        } else withContext(Dispatchers.IO) {
-            runCatching { CxApp.instance.settings.getGalleryCloudUploads(account.phone) }.getOrDefault(emptyMap())
-        }
-    }
-
-    fun startCloudUpload(images: List<LocalGalleryImage>, leadText: String? = null) {
-        if (cloudUploading) return
-        if (images.isEmpty()) {
-            notice = leadText ?: "没有需要上传的图片"
-            noticeTone = SignColors.Warning
-            return
-        }
-        val acc = account.phone.trim()
-        if (acc.isBlank()) {
-            notice = listOfNotNull(leadText, "请先登录学习通账号后再上传云盘").joinToString("；")
-            noticeTone = SignColors.Warning
-            return
-        }
-        val targets = images.take(GalleryCloudUploadManager.MAX_BATCH_UPLOAD)
-        val truncated = images.size > targets.size
-        cloudUploading = true
-        cloudProgressDone = 0
-        cloudProgressTotal = targets.size
-        fun progressNotice(done: Int, total: Int): String = buildString {
-            if (!leadText.isNullOrBlank()) append(leadText).append('\n')
-            append("正在逐张上传云盘（$done/$total），已自动限速防风控，请稍候...")
-        }
-        notice = progressNotice(0, targets.size)
-        noticeTone = SignColors.Accent
-        scope.launch {
-            val client = CxApp.instance.accountClient(acc, account.cookiesJson)
-            val result = runCatching {
-                GalleryCloudUploadManager.uploadImages(
-                    client = client,
-                    accountKey = acc,
-                    uid = account.uid,
-                    galleryStore = store,
-                    images = targets
-                ) { p ->
-                    cloudProgressDone = p.done
-                    cloudProgressTotal = p.total
-                    notice = progressNotice(p.done, p.total)
-                }
-            }.getOrElse { e ->
-                GalleryCloudUploadManager.GalleryBatchUploadResult(
-                    precheckError = e.message?.takeIf { it.isNotBlank() } ?: "云盘上传失败"
-                )
-            }
-            cloudUploading = false
-            cloudProgressDone = 0
-            cloudProgressTotal = 0
-            cloudReloadTick++
-            val summary = GalleryCloudUploadManager.summarize(result, truncated)
-            notice = if (!leadText.isNullOrBlank()) "$leadText\n$summary" else summary
-            noticeTone = galleryCloudNoticeTone(result)
-        }
-    }
-
+    // 本地图库只管理本机图片：学习通 7.1.0 起不再提前把图库照片预上传云盘，
+    // 真正上传统一推迟到签到提交前现场生成新凭证（见 CxClient.uploadFreshSignPhoto）。
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_IMAGES)
     ) { uris ->
@@ -259,10 +190,6 @@ private fun GalleryHomeScreen(
             val lead = importNoticeText(result)
             notice = lead
             noticeTone = if (result.failed > 0) SignColors.Warning else SignColors.Success
-            // 导入后自动预上传到云盘（逐张限速），之后签到选中这些图直接复用 objectId
-            if (result.importedImages.isNotEmpty()) {
-                startCloudUpload(result.importedImages, lead)
-            }
         }
     }
 
@@ -277,8 +204,6 @@ private fun GalleryHomeScreen(
             }
             .sortedByDescending { it.addedAtMs }
     }
-    val cloudSummaryCount = state.images.count { img -> cloudUploads[img.id]?.isUsable == true }
-    val pendingCloudImages = state.images.filter { img -> cloudUploads[img.id]?.isUsable != true }
 
     LaunchedEffect(filter) {
         selectedIds = emptySet()
@@ -342,16 +267,7 @@ private fun GalleryHomeScreen(
                                 color = CxColors.TextSecondary,
                                 chipFontSize = 10.sp
                             )
-                            if (state.images.isNotEmpty() && account.phone.isNotBlank()) {
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = "云盘预上传：$cloudSummaryCount/${state.images.size} 张已就绪（签到选中直接复用 objectId）",
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.sp,
-                                    color = if (cloudSummaryCount == state.images.size) SignColors.Success else CxColors.TextTertiary
-                                )
                             }
-                        }
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(
@@ -366,7 +282,7 @@ private fun GalleryHomeScreen(
                                 )
                             },
                             loading = importing,
-                            enabled = !importing && !cloudUploading,
+                            enabled = !importing,
                             icon = Icons.Filled.Add,
                             modifier = Modifier.weight(1f),
                             minHeight = 44.dp
@@ -377,24 +293,9 @@ private fun GalleryHomeScreen(
                                 createAndMove = false
                                 showCreateAlbum = true
                             },
-                            enabled = !importing && !cloudUploading,
+                            enabled = !importing,
                             modifier = Modifier.weight(1f),
                             minHeight = 44.dp
-                        )
-                    }
-                    if (account.phone.isNotBlank() && (pendingCloudImages.isNotEmpty() || cloudUploading)) {
-                        Spacer(Modifier.height(8.dp))
-                        CxSecondaryButton(
-                            text = if (cloudUploading) {
-                                "上传云盘（$cloudProgressDone/$cloudProgressTotal）..."
-                            } else {
-                                "上传未上传图片到云盘（${pendingCloudImages.size} 张）"
-                            },
-                            onClick = { startCloudUpload(pendingCloudImages) },
-                            loading = cloudUploading,
-                            enabled = !cloudUploading && !importing,
-                            modifier = Modifier.fillMaxWidth(),
-                            minHeight = 40.dp
                         )
                     }
                     notice?.let { msg ->
@@ -526,8 +427,6 @@ private fun GalleryHomeScreen(
                         path = store.fileOf(image).absolutePath,
                         selected = selected,
                         showCheck = batchMode || selected,
-                        cloudUpload = cloudUploads[image.id],
-                        showCloudBadge = account.phone.isNotBlank(),
                         onClick = {
                             if (batchMode) {
                                 selectedIds = if (selected) selectedIds - image.id else selectedIds + image.id
@@ -550,11 +449,7 @@ private fun GalleryHomeScreen(
                 selectedCount = selectedIds.size,
                 hasTargetAlbum = selectedIds.isNotEmpty(),
                 onMoveToAlbum = { showMoveDialog = true },
-                onDelete = { if (selectedIds.isNotEmpty()) showBatchDeleteConfirm = true },
-                onUploadCloud = {
-                    startCloudUpload(state.images.filter { it.id in selectedIds })
-                },
-                uploadingCloud = cloudUploading
+                onDelete = { if (selectedIds.isNotEmpty()) showBatchDeleteConfirm = true }
             )
         }
     }
@@ -677,7 +572,6 @@ private fun GalleryHomeScreen(
     }
 
     previewImage?.let { image ->
-        val previewUploadState = cloudUploads[image.id]
         ImagePreviewDialog(
             image = image,
             path = store.fileOf(image).absolutePath,
@@ -689,12 +583,7 @@ private fun GalleryHomeScreen(
                     notice = "已删除图片"
                     noticeTone = SignColors.Success
                 }
-            },
-            cloudUpload = previewUploadState,
-            cloudUploading = cloudUploading,
-            onUploadCloud = if (account.phone.isNotBlank() && !cloudUploading && previewUploadState?.isUsable != true) {
-                { startCloudUpload(listOf(image)) }
-            } else null
+            }
         )
     }
 }
@@ -707,30 +596,6 @@ private fun importNoticeText(result: GalleryImportResult): String {
         result.added == 0 -> "导入失败：${result.failed} 张图片无法读取或无法压缩到 50KB 以内"
         else -> "已导入 ${result.added} 张$compressSuffix，另有 ${result.failed} 张失败"
     }
-}
-
-/** 图库网格里单张图片的云盘预上传状态角标文案。 */
-private fun galleryCloudBadgeText(upload: GalleryCloudUpload?): String = when {
-    upload == null -> "未上传"
-    upload.isUsable -> "云盘已传"
-    upload.status == GalleryCloudUpload.STATUS_INVALID -> "凭证失效"
-    upload.status == GalleryCloudUpload.STATUS_BLOCKED -> "云盘受限"
-    else -> "未上传"
-}
-
-private fun galleryCloudBadgeColor(upload: GalleryCloudUpload?): Color = when {
-    upload == null -> Color.White.copy(alpha = 0.82f)
-    upload.isUsable -> SignColors.Success
-    upload.status == GalleryCloudUpload.STATUS_INVALID -> SignColors.Danger
-    upload.status == GalleryCloudUpload.STATUS_BLOCKED -> SignColors.Warning
-    else -> Color.White.copy(alpha = 0.82f)
-}
-
-private fun galleryCloudNoticeTone(result: GalleryCloudUploadManager.GalleryBatchUploadResult): Color = when {
-    result.precheckError.isNotBlank() -> SignColors.Warning
-    result.blockedCount > 0 || result.failedCount > 0 || result.riskPausedCount > 0 || result.skippedCount > 0 -> SignColors.Warning
-    result.successCount > 0 || result.reusedCount > 0 -> SignColors.Success
-    else -> SignColors.Warning
 }
 
 @Composable
@@ -756,74 +621,7 @@ private fun AlbumDetailScreen(
     var showDeleteImages by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<LocalGalleryImage?>(null) }
 
-    // 图集页同样加载当前账号的图库云盘映射，用于角标、自动预上传与批量上传
-    val account by CxApp.instance.settings.state.collectAsState(initial = AccountState())
-    var cloudUploads by remember { mutableStateOf<Map<String, GalleryCloudUpload>>(emptyMap()) }
-    var cloudUploading by remember { mutableStateOf(false) }
-    var cloudProgressDone by remember { mutableStateOf(0) }
-    var cloudProgressTotal by remember { mutableStateOf(0) }
-    var cloudReloadTick by remember { mutableStateOf(0) }
-    LaunchedEffect(account.phone, state.images, cloudReloadTick) {
-        cloudUploads = if (account.phone.isBlank()) {
-            emptyMap()
-        } else withContext(Dispatchers.IO) {
-            runCatching { CxApp.instance.settings.getGalleryCloudUploads(account.phone) }.getOrDefault(emptyMap())
-        }
-    }
-
-    fun startCloudUpload(images: List<LocalGalleryImage>, leadText: String? = null) {
-        if (cloudUploading) return
-        if (images.isEmpty()) {
-            notice = leadText ?: "没有需要上传的图片"
-            noticeTone = SignColors.Warning
-            return
-        }
-        val acc = account.phone.trim()
-        if (acc.isBlank()) {
-            notice = listOfNotNull(leadText, "请先登录学习通账号后再上传云盘").joinToString("；")
-            noticeTone = SignColors.Warning
-            return
-        }
-        val targets = images.take(GalleryCloudUploadManager.MAX_BATCH_UPLOAD)
-        val truncated = images.size > targets.size
-        cloudUploading = true
-        cloudProgressDone = 0
-        cloudProgressTotal = targets.size
-        fun progressNotice(done: Int, total: Int): String = buildString {
-            if (!leadText.isNullOrBlank()) append(leadText).append('\n')
-            append("正在逐张上传云盘（$done/$total），已自动限速防风控，请稍候...")
-        }
-        notice = progressNotice(0, targets.size)
-        noticeTone = SignColors.Accent
-        scope.launch {
-            val client = CxApp.instance.accountClient(acc, account.cookiesJson)
-            val result = runCatching {
-                GalleryCloudUploadManager.uploadImages(
-                    client = client,
-                    accountKey = acc,
-                    uid = account.uid,
-                    galleryStore = store,
-                    images = targets
-                ) { p ->
-                    cloudProgressDone = p.done
-                    cloudProgressTotal = p.total
-                    notice = progressNotice(p.done, p.total)
-                }
-            }.getOrElse { e ->
-                GalleryCloudUploadManager.GalleryBatchUploadResult(
-                    precheckError = e.message?.takeIf { it.isNotBlank() } ?: "云盘上传失败"
-                )
-            }
-            cloudUploading = false
-            cloudProgressDone = 0
-            cloudProgressTotal = 0
-            cloudReloadTick++
-            val summary = GalleryCloudUploadManager.summarize(result, truncated)
-            notice = if (!leadText.isNullOrBlank()) "$leadText\n$summary" else summary
-            noticeTone = galleryCloudNoticeTone(result)
-        }
-    }
-
+    // 本地图集只管理本机图片：不再提前预上传云盘，签到提交前现场生成新凭证上传
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_IMAGES)
     ) { uris ->
@@ -843,10 +641,6 @@ private fun AlbumDetailScreen(
             }
             notice = lead
             noticeTone = if (result.failed > 0) SignColors.Warning else SignColors.Success
-            // 导入后自动预上传云盘
-            if (result.importedImages.isNotEmpty()) {
-                startCloudUpload(result.importedImages, lead)
-            }
         }
     }
 
@@ -854,8 +648,6 @@ private fun AlbumDetailScreen(
         val existing = state.images.map { it.id }.toSet()
         selectedIds = selectedIds.filter { it in existing }.toSet()
     }
-    val albumPendingUploads = albumImages.filter { img -> cloudUploads[img.id]?.isUsable != true }
-    val albumReadyCount = albumImages.count { img -> cloudUploads[img.id]?.isUsable == true }
 
     Column(
         modifier = Modifier
@@ -923,11 +715,7 @@ private fun AlbumDetailScreen(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = if (account.phone.isNotBlank()) {
-                                    "${albumImages.size} 张图片 · 云盘已就绪 $albumReadyCount 张"
-                                } else {
-                                    "${albumImages.size} 张图片"
-                                },
+                                text = "${albumImages.size} 张图片 · 仅保存在本机",
                                 fontSize = 12.sp,
                                 color = CxColors.TextSecondary
                             )
@@ -946,7 +734,7 @@ private fun AlbumDetailScreen(
                                 )
                             },
                             loading = importing,
-                            enabled = !importing && !cloudUploading,
+                            enabled = !importing,
                             icon = Icons.Filled.Add,
                             modifier = Modifier.weight(1f),
                             minHeight = 44.dp
@@ -970,33 +758,18 @@ private fun AlbumDetailScreen(
                         CxSecondaryButton(
                             text = "重命名图集",
                             onClick = { showRename = true },
-                            enabled = !cloudUploading,
+                            enabled = !importing,
                             modifier = Modifier.weight(1f),
                             minHeight = 38.dp
                         )
                         CxSecondaryButton(
                             text = "删除图集",
                             onClick = { showDeleteAlbum = true },
-                            enabled = !cloudUploading,
+                            enabled = !importing,
                             contentColor = SignColors.Danger,
                             borderColor = SignColors.Danger.copy(alpha = 0.45f),
                             modifier = Modifier.weight(1f),
                             minHeight = 38.dp
-                        )
-                    }
-                    if (account.phone.isNotBlank() && (albumPendingUploads.isNotEmpty() || cloudUploading)) {
-                        Spacer(Modifier.height(8.dp))
-                        CxSecondaryButton(
-                            text = if (cloudUploading) {
-                                "上传云盘（$cloudProgressDone/$cloudProgressTotal）..."
-                            } else {
-                                "上传本图集未上传图片到云盘（${albumPendingUploads.size} 张）"
-                            },
-                            onClick = { startCloudUpload(albumPendingUploads) },
-                            loading = cloudUploading,
-                            enabled = !cloudUploading && !importing,
-                            modifier = Modifier.fillMaxWidth(),
-                            minHeight = 40.dp
                         )
                     }
                     notice?.let { msg ->
@@ -1054,8 +827,6 @@ private fun AlbumDetailScreen(
                         path = store.fileOf(image).absolutePath,
                         selected = selected,
                         showCheck = batchMode || selected,
-                        cloudUpload = cloudUploads[image.id],
-                        showCloudBadge = account.phone.isNotBlank(),
                         onClick = {
                             if (batchMode) {
                                 selectedIds = if (selected) selectedIds - image.id else selectedIds + image.id
@@ -1087,7 +858,7 @@ private fun AlbumDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CxDotText(
-                        text = if (cloudUploading) "正在上传云盘 · 请勿退出图库" else "批量操作 · 已选 ${selectedIds.size} 张",
+                        text = "批量操作 · 已选 ${selectedIds.size} 张",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = CxColors.TextPrimary,
@@ -1097,18 +868,6 @@ private fun AlbumDetailScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        CxPrimaryButton(
-                            text = if (cloudUploading) "上传中..." else "上传云盘",
-                            onClick = {
-                                if (selectedIds.isNotEmpty()) {
-                                    startCloudUpload(albumImages.filter { it.id in selectedIds })
-                                }
-                            },
-                            loading = cloudUploading,
-                            enabled = selectedIds.isNotEmpty() && !cloudUploading,
-                            modifier = Modifier.weight(1f),
-                            minHeight = 44.dp
-                        )
                         CxSecondaryButton(
                             text = "移出图集",
                             onClick = {
@@ -1122,7 +881,7 @@ private fun AlbumDetailScreen(
                                     noticeTone = SignColors.Success
                                 }
                             },
-                            enabled = selectedIds.isNotEmpty() && !cloudUploading,
+                            enabled = selectedIds.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                             minHeight = 44.dp
                         )
@@ -1134,7 +893,7 @@ private fun AlbumDetailScreen(
                         CxPrimaryButton(
                             text = "删除图片",
                             onClick = { if (selectedIds.isNotEmpty()) showDeleteImages = true },
-                            enabled = selectedIds.isNotEmpty() && !cloudUploading,
+                            enabled = selectedIds.isNotEmpty(),
                             containerColor = SignColors.Danger,
                             contentColor = Color.White,
                             modifier = Modifier.weight(1f),
@@ -1201,7 +960,6 @@ private fun AlbumDetailScreen(
     }
 
     previewImage?.let { image ->
-        val previewUploadState = cloudUploads[image.id]
         ImagePreviewDialog(
             image = image,
             path = store.fileOf(image).absolutePath,
@@ -1213,18 +971,13 @@ private fun AlbumDetailScreen(
                     notice = "已删除图片"
                     noticeTone = SignColors.Success
                 }
-            },
-            cloudUpload = previewUploadState,
-            cloudUploading = cloudUploading,
-            onUploadCloud = if (account.phone.isNotBlank() && !cloudUploading && previewUploadState?.isUsable != true) {
-                { startCloudUpload(listOf(image)) }
-            } else null
+            }
         )
     }
 }
 
 @Composable
-private fun GalleryTopBar(
+internal fun GalleryTopBar(
     title: String,
     onBack: () -> Unit,
     actions: @Composable RowScope.() -> Unit = {}
@@ -1280,15 +1033,13 @@ private fun GalleryFilterChip(text: String, selected: Boolean, onClick: () -> Un
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GalleryImageCell(
+internal fun GalleryImageCell(
     path: String,
     selected: Boolean,
     showCheck: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    cloudUpload: GalleryCloudUpload? = null,
-    showCloudBadge: Boolean = false
+    modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(12.dp)
     Box(
@@ -1318,25 +1069,6 @@ private fun GalleryImageCell(
                     .fillMaxSize()
                     .background(SignColors.Accent.copy(alpha = 0.16f))
             )
-        }
-        if (showCloudBadge) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(5.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.62f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = galleryCloudBadgeText(cloudUpload),
-                    fontSize = 9.sp,
-                    lineHeight = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = galleryCloudBadgeColor(cloudUpload),
-                    maxLines = 1
-                )
-            }
         }
         if (showCheck) {
             Box(
@@ -1371,9 +1103,7 @@ private fun GalleryBatchBar(
     selectedCount: Int,
     hasTargetAlbum: Boolean,
     onMoveToAlbum: () -> Unit,
-    onDelete: () -> Unit,
-    onUploadCloud: () -> Unit = {},
-    uploadingCloud: Boolean = false
+    onDelete: () -> Unit
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -1388,7 +1118,7 @@ private fun GalleryBatchBar(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             CxDotText(
-                text = if (uploadingCloud) "正在上传云盘 · 请勿退出图库" else "批量操作 · 已选 $selectedCount 张",
+                text = "批量操作 · 已选 $selectedCount 张",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = CxColors.TextPrimary,
@@ -1398,18 +1128,10 @@ private fun GalleryBatchBar(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                CxPrimaryButton(
-                    text = if (uploadingCloud) "上传中..." else "上传云盘",
-                    onClick = onUploadCloud,
-                    loading = uploadingCloud,
-                    enabled = hasTargetAlbum && !uploadingCloud,
-                    modifier = Modifier.weight(1f),
-                    minHeight = 44.dp
-                )
                 CxSecondaryButton(
                     text = "移入图集",
                     onClick = onMoveToAlbum,
-                    enabled = hasTargetAlbum && !uploadingCloud,
+                    enabled = hasTargetAlbum,
                     modifier = Modifier.weight(1f),
                     minHeight = 44.dp
                 )
@@ -1421,7 +1143,7 @@ private fun GalleryBatchBar(
                 CxPrimaryButton(
                     text = "删除图片",
                     onClick = onDelete,
-                    enabled = hasTargetAlbum && !uploadingCloud,
+                    enabled = hasTargetAlbum,
                     containerColor = SignColors.Danger,
                     contentColor = Color.White,
                     modifier = Modifier.weight(1f),
@@ -1751,7 +1473,7 @@ private fun AlbumBoardCard(
 }
 
 @Composable
-private fun GalleryThumb(
+internal fun GalleryThumb(
     path: String,
     maxSize: Int,
     modifier: Modifier = Modifier,
@@ -2003,7 +1725,7 @@ private fun DeleteAlbumDialog(
 }
 
 @Composable
-private fun GalleryConfirmDialog(
+internal fun GalleryConfirmDialog(
     title: String,
     message: String,
     confirmText: String,
@@ -2052,14 +1774,11 @@ private fun ImagePreviewDialog(
     image: LocalGalleryImage,
     path: String,
     onDismiss: () -> Unit,
-    onDelete: () -> Unit,
-    cloudUpload: GalleryCloudUpload? = null,
-    cloudUploading: Boolean = false,
-    onUploadCloud: (() -> Unit)? = null
+    onDelete: () -> Unit
 ) {
     CxCompactDialog(
         title = "图片预览",
-        subtitle = "本地图库图片 · ${image.fileName} · ${galleryCloudBadgeText(cloudUpload)}",
+        subtitle = "本地图库图片 · ${image.fileName} · 签到提交时现场上传",
         icon = Icons.Filled.PhotoLibrary,
         accent = SignColors.Accent,
         onDismiss = onDismiss,
@@ -2103,28 +1822,13 @@ private fun ImagePreviewDialog(
             )
         }
         Spacer(Modifier.height(10.dp))
-        if (cloudUpload?.isUsable == true) {
-            Text(
-                text = "已预上传云盘：签到选中此图将直接复用该凭证，不再重复上传占用云盘空间",
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                color = SignColors.Success,
-                modifier = Modifier.fillMaxWidth()
-            )
-        } else if (onUploadCloud != null) {
-            CxSecondaryButton(
-                text = when {
-                    cloudUploading -> "上传云盘中..."
-                    cloudUpload?.status == GalleryCloudUpload.STATUS_INVALID -> "凭证已失效，重新上传到云盘"
-                    cloudUpload?.status == GalleryCloudUpload.STATUS_BLOCKED -> "云盘受限，重试上传到云盘"
-                    else -> "上传到云盘（签到选中时直接复用）"
-                },
-                onClick = onUploadCloud,
-                enabled = !cloudUploading,
-                modifier = Modifier.fillMaxWidth(),
-                minHeight = 42.dp
-            )
-        }
+        Text(
+            text = "本地图库只保存本机图片。新版学习通签到会在提交前现场生成新凭证上传，选中此图即可。",
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = CxColors.TextSecondary,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

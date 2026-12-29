@@ -42,9 +42,11 @@ object GalleryImageCompressor {
         val orientation = readExifOrientation(file)
         val needsOrientationFix = orientation != ExifInterface.ORIENTATION_NORMAL &&
             orientation != ExifInterface.ORIENTATION_UNDEFINED
-        // 小于 50KB 的标准 JPEG/PNG 且方向正常：直接保留原文件，避免无意义的有损压缩。
-        // 非 JPEG/PNG（WebP/GIF/HEIC 等）统一归一化为 JPEG；带 EXIF 旋转方向的图也需重编码转正。
-        if (file.length() < maxBytes && supportedExt && !needsOrientationFix) return file
+        val (width, height) = readImageBounds(file)
+        val dimensionsOk = width > 0 && height > 0 && maxOf(width, height) <= MAX_SIDE
+        // 小于 50KB、标准 JPEG/PNG、方向正常且最长边不超过 1280：直接保留原文件，避免无意义的有损压缩。
+        // 非 JPEG/PNG（WebP/GIF/HEIC 等）统一归一化为 JPEG；带 EXIF 旋转方向或分辨率过大的图也需重编码。
+        if (file.length() < maxBytes && supportedExt && !needsOrientationFix && dimensionsOk) return file
         val out = File(file.parentFile, file.nameWithoutExtension + ".jpg")
         val ok = compressToFile(file, out, maxBytes)
         if (!ok || !out.exists() || out.length() <= 0L || out.length() >= maxBytes) {
@@ -53,6 +55,50 @@ object GalleryImageCompressor {
         }
         if (out != file && file.exists()) runCatching { file.delete() }
         return out
+    }
+
+    /**
+     * 上传前快速校验：文件必须已经是合规的小图（JPEG/PNG、真实文件头与扩展名一致、尺寸有效、
+     * 最长边不超过 1280、EXIF 方向正常且小于 [maxBytes]）。返回 false 时调用方应重新压缩。
+     */
+    fun isReadyForUpload(file: File, maxBytes: Long = MAX_GALLERY_IMAGE_BYTES): Boolean {
+        if (!file.exists() || file.length() <= 0L || file.length() >= maxBytes) return false
+        val ext = file.extension.lowercase()
+        if (ext != "jpg" && ext != "jpeg" && ext != "png") return false
+        val head = readFileHead(file, 8) ?: return false
+        val isJpeg = head.size >= 2 &&
+            head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()
+        val isPng = head.size >= 8 &&
+            head[0] == 0x89.toByte() && head[1] == 0x50.toByte() &&
+            head[2] == 0x4E.toByte() && head[3] == 0x47.toByte() &&
+            head[4] == 0x0D.toByte() && head[5] == 0x0A.toByte() &&
+            head[6] == 0x1A.toByte() && head[7] == 0x0A.toByte()
+        val extMatches = if (ext == "png") isPng else isJpeg
+        if (!extMatches) return false
+        val (width, height) = readImageBounds(file)
+        if (width <= 0 || height <= 0 || maxOf(width, height) > MAX_SIDE) return false
+        val orientation = readExifOrientation(file)
+        return orientation == ExifInterface.ORIENTATION_NORMAL ||
+            orientation == ExifInterface.ORIENTATION_UNDEFINED
+    }
+
+    private fun readFileHead(file: File, count: Int): ByteArray? = runCatching {
+        file.inputStream().use { input ->
+            val buffer = ByteArray(count)
+            var filled = 0
+            while (filled < count) {
+                val read = input.read(buffer, filled, count - filled)
+                if (read < 0) break
+                filled += read
+            }
+            if (filled <= 0) null else buffer.copyOf(filled)
+        }
+    }.getOrNull()
+
+    private fun readImageBounds(file: File): Pair<Int, Int> {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(file.absolutePath, bounds) }
+        return bounds.outWidth to bounds.outHeight
     }
 
     private fun readExifOrientation(file: File): Int = runCatching {

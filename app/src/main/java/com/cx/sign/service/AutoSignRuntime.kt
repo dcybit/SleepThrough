@@ -38,8 +38,6 @@ object AutoSignRuntime {
     private val _statuses = MutableStateFlow<Map<String, Status>>(emptyMap())
     val statuses: StateFlow<Map<String, Status>> = _statuses
 
-    fun statusFor(phone: String): Status = _statuses.value[phone] ?: Status()
-
     fun anyRunning(): Boolean = _statuses.value.values.any { it.running }
 
     @Synchronized

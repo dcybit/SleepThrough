@@ -31,9 +31,7 @@ data class BaiduSuggestion(
     val uid: String = "",
     val lat: Double? = null,
     val lng: Double? = null
-) {
-    val hasCoordinates: Boolean get() = lat != null && lng != null
-}
+)
 
 data class BaiduPageResult(
     val places: List<BaiduPlace>,

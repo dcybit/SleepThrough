@@ -158,9 +158,6 @@ object GroupRefreshSession {
     }
 
     @Synchronized
-    fun isAutoRefreshed(phone: String): Boolean = phone.trim() in autoRefreshedPhones
-
-    @Synchronized
     fun cachedGroups(phone: String): List<GroupBrief>? = cachedGroups[phone.trim()]
 
     @Synchronized

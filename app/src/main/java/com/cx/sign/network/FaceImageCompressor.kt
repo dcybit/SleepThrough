@@ -38,10 +38,12 @@ internal object FaceImageCompressor {
         if (width <= 0 || height <= 0) return raw
 
         val rawMaxSide = max(width, height)
+        val sourceIsJpeg = raw.size >= 2 &&
+            raw[0] == 0xFF.toByte() && raw[1] == 0xD8.toByte()
         val orientation = readExifOrientation(raw)
         val orientationIsNormal = orientation == ExifInterface.ORIENTATION_NORMAL ||
             orientation == ExifInterface.ORIENTATION_UNDEFINED
-        if (orientationIsNormal && rawMaxSide <= MAX_LONG_SIDE && raw.size <= TARGET_BYTES) {
+        if (sourceIsJpeg && orientationIsNormal && rawMaxSide <= MAX_LONG_SIDE && raw.size <= TARGET_BYTES) {
             return raw
         }
 
@@ -69,7 +71,8 @@ internal object FaceImageCompressor {
                     if (candidate == null || candidate.isEmpty()) continue
                     if (best == null || candidate.size < best.size) best = candidate
                     if (candidate.size <= TARGET_BYTES) {
-                        return if (candidate.size < raw.size) candidate else raw
+                        // 非 JPEG 或带旋转方向的原图即使重编码后略大，也必须返回转正后的 JPEG，避免上传类型/方向错误
+                        return if (sourceIsJpeg && orientationIsNormal && candidate.size >= raw.size) raw else candidate
                     }
                 }
                 if (side <= MIN_LONG_SIDE) break
@@ -85,7 +88,9 @@ internal object FaceImageCompressor {
                 side = max(current.width, current.height)
             }
             val compressed = best
-            return if (compressed != null && compressed.isNotEmpty() && compressed.size < raw.size) {
+            return if (compressed != null && compressed.isNotEmpty() &&
+                (!sourceIsJpeg || !orientationIsNormal || compressed.size < raw.size)
+            ) {
                 compressed
             } else {
                 raw

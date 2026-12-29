@@ -39,6 +39,4 @@ interface SignLogDao {
     @Query("UPDATE sign_logs SET phone = :phone WHERE phone = ''")
     suspend fun bindLegacyLogs(phone: String)
 
-    @Query("SELECT COUNT(*) FROM sign_logs WHERE phone = :phone AND activityId = :activityId AND result = '签到成功'")
-    suspend fun countSuccess(phone: String, activityId: String): Int
 }

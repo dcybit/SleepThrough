@@ -15,10 +15,6 @@ object CxHttpClient {
     /** 当前账号（设备主账号=真机档案 / 其他账号=独立派生档案）对应的 WebView UA；保留属性兼容旧调用点。 */
     val UA: String get() = DeviceIdentity.profileFor(DeviceIdentity.currentAccountKey()).webViewUa
 
-    /** 指定账号的 WebView UA（含 schild 与设备后缀），HTTP 客户端默认 UA 使用同一份。 */
-    fun webUaFor(accountKey: String? = null): String =
-        DeviceIdentity.profileFor(accountKey?.takeIf { it.isNotBlank() } ?: DeviceIdentity.currentAccountKey()).webViewUa
-
     private var _cookieStore: CookieStore? = null
     fun setCookieStore(store: CookieStore) { _cookieStore = store }
     private val cookieStore get() = _cookieStore ?: error("CookieStore 未初始化，需要先调用 setCookieStore")

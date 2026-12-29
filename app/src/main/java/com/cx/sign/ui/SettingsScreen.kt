@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -56,10 +57,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cx.sign.CxApp
-import com.cx.sign.data.GalleryCloudUploadManager
+import com.cx.sign.data.FaceReferenceStore
 import com.cx.sign.data.LocalGalleryState
 import com.cx.sign.network.CxClient
 import com.cx.sign.network.CxHttpClient
+import com.cx.sign.network.DeviceIdentity
 import com.cx.sign.network.UpdateChecker
 import com.cx.sign.network.UpdateInfo
 import com.cx.sign.ui.theme.CxColors
@@ -80,12 +82,29 @@ fun SettingsScreen(
 ) {
     var showGallery by rememberSaveable { mutableStateOf(false) }
     var showHelp by rememberSaveable { mutableStateOf(false) }
+    var showFaceRefs by rememberSaveable { mutableStateOf(false) }
+
+    // ---------- 人脸校验参考照（按当前账号隔离保存于私有目录） ----------
+    val currentAccountKey = remember { DeviceIdentity.currentAccountKey() }
+    val faceRefsStore = CxApp.instance.faceRefs
+    var faceRefCount by remember { mutableStateOf(faceRefsStore.count(currentAccountKey)) }
+
     if (showHelp) {
         HelpScreen(onBack = { showHelp = false })
         return
     }
     if (showGallery) {
         LocalGalleryScreen(onBack = { showGallery = false })
+        return
+    }
+    if (showFaceRefs) {
+        FaceReferenceScreen(
+            accountKey = currentAccountKey,
+            onBack = {
+                showFaceRefs = false
+                faceRefCount = faceRefsStore.count(currentAccountKey)
+            }
+        )
         return
     }
     BackHandler(onBack = onBack)
@@ -95,6 +114,42 @@ fun SettingsScreen(
     var importingGallery by remember { mutableStateOf(false) }
     var galleryMessage by remember { mutableStateOf<String?>(null) }
     var galleryMessageTone by remember { mutableStateOf<Color?>(null) }
+
+    var importingFaceRefs by remember { mutableStateOf(false) }
+    var faceRefMessage by remember { mutableStateOf<String?>(null) }
+    var faceRefTone by remember { mutableStateOf<Color?>(null) }
+    val faceRefImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(FaceReferenceStore.MAX_IMAGES)
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            importingFaceRefs = true
+            faceRefMessage = null
+            val remaining = (FaceReferenceStore.MAX_IMAGES - faceRefsStore.count(currentAccountKey)).coerceAtLeast(0)
+            var added = 0
+            var failed = 0
+            if (remaining == 0) {
+                failed = uris.size
+            } else {
+                withContext(Dispatchers.IO) {
+                    for (uri in uris.take(remaining)) {
+                        val ok = faceRefsStore.importUri(context.contentResolver, currentAccountKey, uri)
+                        if (ok) added++ else failed++
+                    }
+                }
+                if (uris.size > remaining) failed += uris.size - remaining
+            }
+            faceRefCount = faceRefsStore.count(currentAccountKey)
+            importingFaceRefs = false
+            faceRefTone = if (added > 0 && failed == 0) SignColors.Success else SignColors.Warning
+            faceRefMessage = when {
+                remaining == 0 -> "最多保存 ${FaceReferenceStore.MAX_IMAGES} 张人脸参考照，请先删除后再导入"
+                added == 0 -> "导入失败：所选图片无法读取或解码，请换一张清晰的本人正脸照"
+                failed == 0 -> "已导入 $added 张人脸参考照"
+                else -> "已导入 $added 张，另有 $failed 张未导入"
+            }
+        }
+    }
     val galleryImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(50)
     ) { uris ->
@@ -114,32 +169,8 @@ fun SettingsScreen(
                 else -> "已导入 ${result.added} 张$compressSuffix，另有 ${result.failed} 张失败"
             }
             galleryMessageTone = if (result.failed > 0) SignColors.Warning else SignColors.Success
-            // 导入后自动预上传云盘，之后签到选中这些图直接复用 objectId
-            if (result.importedImages.isNotEmpty()) {
-                val accState = runCatching { CxApp.instance.settings.state.first() }.getOrNull()
-                if (accState != null && accState.phone.isNotBlank()) {
-                    val targets = result.importedImages.take(GalleryCloudUploadManager.MAX_BATCH_UPLOAD)
-                    galleryMessage = "$msg\n正在逐张上传云盘（0/${targets.size}），已自动限速防风控..."
-                    val uploadRes = runCatching {
-                        GalleryCloudUploadManager.uploadImages(
-                            client = CxApp.instance.accountClient(accState.phone, accState.cookiesJson),
-                            accountKey = accState.phone,
-                            uid = accState.uid,
-                            galleryStore = CxApp.instance.gallery,
-                            images = targets
-                        )
-                    }.getOrElse { e ->
-                        GalleryCloudUploadManager.GalleryBatchUploadResult(
-                            precheckError = e.message?.takeIf { it.isNotBlank() } ?: "云盘上传失败"
-                        )
-                    }
-                    msg = "$msg\n" + GalleryCloudUploadManager.summarize(uploadRes, result.importedImages.size > targets.size)
-                    galleryMessageTone = if (uploadRes.successCount > 0 || uploadRes.reusedCount > 0) SignColors.Success else SignColors.Warning
-                } else {
-                    msg = "$msg\n未登录学习通账号，暂未上传云盘"
-                }
-            }
-            galleryMessage = msg
+            // 学习通 7.1.0 起不再提前把图库照片预上传云盘：本地图库只保存本机图片，签到提交前再现场生成新凭证上传
+            galleryMessage = msg + if (result.added > 0) "\n照片仅保存在本地图库，签到提交时现场生成新凭证上传" else ""
         }
     }
     val versionName = remember {
@@ -308,6 +339,78 @@ fun SettingsScreen(
                 galleryMessage?.let { msg ->
                     Spacer(Modifier.height(10.dp))
                     CxNotice(message = msg, tone = galleryMessageTone)
+                }
+            }
+
+            // ---------- 人脸校验参考照 ----------
+            CxCard(
+                modifier = Modifier.fillMaxWidth(),
+                padding = PaddingValues(14.dp),
+                background = CxColors.Surface
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CxColors.AccentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Person,
+                            contentDescription = null,
+                            tint = SignColors.Accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "人脸校验参考照",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CxColors.TextPrimary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "人脸签到选图时从这里选择",
+                            fontSize = 12.sp,
+                            color = CxColors.TextSecondary
+                        )
+                    }
+                    CxChip(
+                        text = if (faceRefCount == 0) "空" else "$faceRefCount 张",
+                        color = if (faceRefCount == 0) CxColors.TextTertiary else SignColors.Accent
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CxPrimaryButton(
+                        text = if (importingFaceRefs) "导入中..." else "系统相册导入",
+                        onClick = {
+                            faceRefImportLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        loading = importingFaceRefs,
+                        enabled = !importingFaceRefs,
+                        icon = Icons.Filled.Add,
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
+                    )
+                    CxSecondaryButton(
+                        text = "打开人脸参考照",
+                        onClick = { showFaceRefs = true },
+                        modifier = Modifier.weight(1f),
+                        minHeight = 44.dp
+                    )
+                }
+                faceRefMessage?.let { msg ->
+                    Spacer(Modifier.height(10.dp))
+                    CxNotice(message = msg, tone = faceRefTone)
                 }
             }
 

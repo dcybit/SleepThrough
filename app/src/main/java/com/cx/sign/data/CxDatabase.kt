@@ -60,7 +60,7 @@ class DataStoreCookieStore(private val settings: SettingsStore) : com.cx.sign.ne
     @Synchronized
     override fun save(url: HttpUrl, cookies: List<Cookie>) {
         for (c in cookies) {
-            val key = c.domain.lowercase()
+            val key = c.domain.lowercase().trimStart('.')
             hosts.getOrPut(key) { mutableListOf() }
                 .removeAll { it.name == c.name }
             hosts[key]!!.add(c)
@@ -122,9 +122,9 @@ class DataStoreCookieStore(private val settings: SettingsStore) : com.cx.sign.ne
                     if (j.optBoolean("secure")) secure()
                 }
                 .build()
-            hosts.getOrPut(cookie.domain.lowercase()) { mutableListOf() }
+            hosts.getOrPut(cookie.domain.lowercase().trimStart('.')) { mutableListOf() }
                 .removeAll { it.name == cookie.name }
-            hosts[cookie.domain.lowercase()]!!.add(cookie)
+            hosts[cookie.domain.lowercase().trimStart('.')]!!.add(cookie)
         }
     }
 
@@ -149,7 +149,7 @@ class AccountCookieStore(
     @Synchronized
     override fun save(url: HttpUrl, cookies: List<Cookie>) {
         for (c in cookies) {
-            val key = c.domain.lowercase()
+            val key = c.domain.lowercase().trimStart('.')
             hosts.getOrPut(key) { mutableListOf() }
                 .removeAll { it.name == c.name }
             hosts[key]!!.add(c)
@@ -215,11 +215,12 @@ class AccountCookieStore(
                     if (j.optBoolean("secure")) secure()
                 }
                 .build()
-            hosts.getOrPut(cookie.domain.lowercase()) { mutableListOf() }
+            hosts.getOrPut(cookie.domain.lowercase().trimStart('.')) { mutableListOf() }
                 .removeAll { it.name == cookie.name }
-            hosts[cookie.domain.lowercase()]!!.add(cookie)
+            hosts[cookie.domain.lowercase().trimStart('.')]!!.add(cookie)
         }
     }
 
     private fun isExpired(c: Cookie): Boolean = c.expiresAt > 0 && c.expiresAt < System.currentTimeMillis()
 }
+

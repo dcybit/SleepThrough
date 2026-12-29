@@ -42,7 +42,9 @@ import com.cx.sign.data.AccountState
 import com.cx.sign.data.SignLog
 import com.cx.sign.data.SignLogDao
 import com.cx.sign.network.CxClient
+import com.cx.sign.network.DeviceRiskGuard
 import com.cx.sign.network.RequestPacer
+import com.cx.sign.network.RiskSignalClassifier
 import com.cx.sign.network.SignLocation
 import com.cx.sign.network.SignResult
 import com.cx.sign.network.SIGN_TYPE_PHOTO
@@ -89,13 +91,10 @@ fun GroupSignDialog(
         status = "已填入百度地图地点：${place.fullName}"
     }
 
-    // 手动群聊签到只使用本次弹窗内临时选择的照片，不读取、也不写入自动页默认设置。
-    var manualPhotoId by remember { mutableStateOf("") }
+    // 手动群聊签到只使用本次弹窗内临时选择的本地图库照片（只记路径，不上传），
+    // 真正上传放在预检完成后的提交瞬间，不读取、也不写入自动页默认设置。
     var manualPhotoPath by remember { mutableStateOf("") }
-    // 本次手动签到的照片凭证来源，用于缓存 objectId 失效时自动重传并清掉失效缓存
-    var manualPhotoSourceHash by remember { mutableStateOf("") }
-    var manualPhotoCacheAccount by remember { mutableStateOf("") }
-    var manualPhotoReusedCache by remember { mutableStateOf(false) }
+    val manualPhotoReady = manualPhotoPath.isNotBlank()
     val manualPhotoType = signPhotoTypeFromPath(manualPhotoPath)
 
     fun parseGroupIds(text: String): Pair<String?, String?> {
@@ -118,11 +117,11 @@ fun GroupSignDialog(
         } catch (_: Exception) { /* 忽略 */ }
     }
 
-    // 统一提交逻辑（位置 / 普通 / 手势 / 签到码 / 拍照：使用已准备好的 objectId）
-    fun doSubmit(photoObjectId: String? = null, photoFilename: String? = null) {
+    // 统一提交逻辑（位置 / 普通 / 手势 / 签到码 / 拍照：拍照在预检后现场生成新凭证上传）
+    fun doSubmit() {
         val r = pre ?: run { status = "请先预检"; return }
         if (r.statusContent != null || !r.canSubmit) return
-        if (r.isPhoto && photoObjectId.isNullOrBlank()) { status = "请先从相册选择拍照签到照片"; return }
+        if (r.isPhoto && manualPhotoPath.isBlank()) { status = "请先从相册选择拍照签到照片"; return }
         val needsCode = !r.isPhoto && !r.isLocation && (r.type == 3 || r.type == 5)
         val code = signCode.trim()
         if (needsCode && (code.isBlank() || (r.type == 3 && code.length < 4))) {
@@ -156,44 +155,64 @@ fun GroupSignDialog(
                     if (!oid.isNullOrBlank() && !filename.isNullOrBlank())
                         """{"files":[{"name":"$filename","objectid":"$oid","type":"${filename.substringAfterLast('.', "jpg")}"}]}"""
                     else null
-                suspend fun submitOnce(oid: String?, filename: String?): SignResult = withContext(Dispatchers.IO) {
-                    client.groupSubmit(
-                        realActiveId, submitChatId, settings.uid,
-                        realname = settings.realname,
-                        location = location,
-                        objectId = oid,
-                        photoResult = buildPhotoResult(oid, filename),
-                        fid = settings.schoolId.ifBlank { "0" },
-                        signCode = if (needsCode) code else null
-                    )
-                }
-                var result = submitOnce(photoObjectId, photoFilename)
-                // 复用的缓存 objectId 失效时，自动重传本地照片并重试一次（与手动课程拍照保持一致）
-                if (!photoObjectId.isNullOrBlank() && manualPhotoReusedCache &&
-                    isPhotoCredentialInvalidResult(result) && manualPhotoPath.isNotBlank()
-                ) {
-                    status = "缓存照片凭证已失效，重新上传照片..."
-                    val fresh = runCatching {
-                        val savedFallback = runCatching {
-                            CxApp.instance.settings.getAutoSignConfig(settings.phone).availableGroupPhotoCredential()
-                        }.getOrNull() ?: ("" to "")
-                        reuploadStoredSignPhoto(
+                var photoObjectId: String? = null
+                var photoFilename: String? = null
+                var riskReported = true
+                var canRetryFresh = false
+                if (r.isPhoto) {
+                    val localFile = java.io.File(manualPhotoPath)
+                    canRetryFresh = localFile.exists() && localFile.length() > 0L
+                    status = "正在上传签到照片..."
+                    val savedFallback = runCatching {
+                        CxApp.instance.settings.getAutoSignConfig(settings.phone)
+                            .availableGroupPhotoCredential().first
+                    }.getOrNull().orEmpty()
+                    photoObjectId = try {
+                        uploadSignPhotoForSubmit(
                             client = client,
                             uid = settings.uid,
-                            cacheAccount = manualPhotoCacheAccount.ifBlank { settings.phone },
+                            localPath = manualPhotoPath,
+                            fallbackObjectId = savedFallback
+                        )
+                    } catch (e: Exception) {
+                        status = "照片上传失败: ${e.message ?: "请稍后重试"}"
+                        return@launch
+                    }
+                    photoFilename = "auto.$manualPhotoType"
+                    riskReported = !canRetryFresh
+                }
+                suspend fun submitOnce(oid: String?, filename: String?, reportRisk: Boolean): SignResult =
+                    withContext(Dispatchers.IO) {
+                        client.groupSubmit(
+                            realActiveId, submitChatId, settings.uid,
+                            realname = settings.realname,
+                            location = location,
+                            objectId = oid,
+                            photoResult = buildPhotoResult(oid, filename),
+                            fid = settings.schoolId.ifBlank { "0" },
+                            signCode = if (needsCode) code else null,
+                            reportRiskOnFailure = reportRisk
+                        )
+                    }
+                var result = submitOnce(photoObjectId, photoFilename, riskReported)
+                // 新版服务端可能因凭证新鲜度判定“签到环境异常”：抑制首次风控上报，现场再生成一份新照片重试一次
+                if (r.isPhoto && !riskReported && isPhotoCredentialInvalidResult(result)) {
+                    status = "照片凭证未被接受，正在重新生成照片并重试..."
+                    val fresh = runCatching {
+                        client.uploadFreshSignPhoto(
+                            uid = settings.uid.toLongOrNull() ?: 0L,
                             sourceFile = java.io.File(manualPhotoPath),
-                            oldObjectId = photoObjectId.orEmpty(),
-                            sourceHash = manualPhotoSourceHash,
-                            fallbackObjectId = savedFallback.first,
-                            fallbackLocalPath = savedFallback.second
+                            preferredName = "group_manual_${System.currentTimeMillis()}.$manualPhotoType"
                         )
                     }.getOrNull()
-                    if (fresh != null) {
-                        manualPhotoId = fresh.objectId
-                        manualPhotoPath = fresh.localPath
-                        manualPhotoReusedCache = false
-                        result = submitOnce(fresh.objectId, "auto.${fresh.fileType}")
+                    if (!fresh.isNullOrBlank()) {
+                        result = submitOnce(fresh, photoFilename, true)
+                        riskReported = true
                     }
+                }
+                if (r.isPhoto && !riskReported && RiskSignalClassifier.isGuardSignal(result)) {
+                    DeviceRiskGuard.report(settings.phone, result, "群聊拍照签到重试后仍异常")
+                    riskReported = true
                 }
                 status = "结果: ${result.display}"
                 runCatching {
@@ -231,9 +250,8 @@ fun GroupSignDialog(
     }
 
     /**
-     * 从相册选照片并上传，仅保存本次手动群签弹窗的临时状态，不写入自动页默认设置。
-     * submitAfter=true 时上传成功后立即用这张照片提交拍照签到；false 时只提前准备本次照片。
-     * 云盘因账号未实名拒绝上传时，只读复用已保存的群聊照片凭证完成本次手动签到。
+     * 从本地图库选照片，仅记录本次手动群签弹窗的临时本地路径，不提前上传、不写入自动页默认设置。
+     * submitAfter=true 时选完立即提交（提交时再现场上传新凭证）；false 时只准备本地照片。
      */
     fun pickManualPhoto(submitAfter: Boolean) {
         if (photoBusy || submitting) return
@@ -242,48 +260,22 @@ fun GroupSignDialog(
         scope.launch {
             photoBusy = true
             RequestPacer.beginManualWindow(settings.phone)
-            status = if (submitAfter) "请从相册选择照片..." else "请从相册选择提前准备的照片..."
+            status = if (submitAfter) "请从本地图库选择照片..." else "请从本地图库选择提前准备的照片..."
             try {
-                val savedPhoto = runCatching {
-                    CxApp.instance.settings.getAutoSignConfig(settings.phone).availableGroupPhotoCredential()
-                }.getOrNull() ?: ("" to "")
-                val outcome = pickAndUploadSignPhoto(
-                    client, settings.uid, "group_photo",
-                    accountKey = settings.phone,
-                    fallbackObjectId = savedPhoto.first,
-                    fallbackLocalPath = savedPhoto.second
-                )
-                when (outcome) {
+                when (val outcome = pickSignPhotoLocal()) {
                     PhotoPickOutcome.Cancelled -> {
                         status = "已取消选择照片"
                     }
                     is PhotoPickOutcome.Failure -> {
-                        status = "照片上传失败: ${outcome.message}"
+                        status = "选择照片失败: ${outcome.message}"
                     }
                     is PhotoPickOutcome.Success -> {
-                        manualPhotoId = outcome.photo.objectId
                         manualPhotoPath = outcome.photo.localPath
-                        manualPhotoSourceHash = outcome.photo.sourceHash
-                        manualPhotoCacheAccount = outcome.photo.cacheAccount
-                        manualPhotoReusedCache = outcome.photo.reusedCache
-                        val reused = outcome.photo.reusedSaved
-                        val cached = outcome.photo.reusedCache
                         if (submitAfter) {
-                            status = when {
-                                reused -> "云盘上传受限，已复用已保存的群聊签到照片，提交签到..."
-                                cached -> "已复用此前上传的照片凭证（未占用新云盘空间），提交签到..."
-                                else -> "照片已上传，提交签到..."
-                            }
-                            doSubmit(
-                                photoObjectId = outcome.photo.objectId,
-                                photoFilename = "auto.${outcome.photo.fileType}"
-                            )
+                            status = "已选择本地照片，预检后现场上传并提交..."
+                            doSubmit()
                         } else {
-                            status = when {
-                                reused -> "云盘上传受限，已复用已保存的群聊签到照片（仅用于本次手动签到，关闭弹窗后失效）"
-                                cached -> "已复用此前上传的照片凭证（仅用于本次手动签到，关闭弹窗后失效）"
-                                else -> "照片已上传，仅用于本次手动签到（关闭弹窗后失效）"
-                            }
+                            status = "已选择本地照片，提交时现场生成新凭证上传（仅用于本次手动签到，关闭弹窗后失效）"
                         }
                     }
                 }
@@ -359,15 +351,12 @@ fun GroupSignDialog(
                     text = when {
                         submitting -> "提交中..."
                         photoBusy -> "处理中..."
-                        manualPhotoId.isNotBlank() -> "提交拍照签到"
+                        manualPhotoReady -> "提交拍照签到"
                         else -> "选择照片并签到"
                     },
                     onClick = {
-                        if (manualPhotoId.isNotBlank()) {
-                            doSubmit(
-                                photoObjectId = manualPhotoId,
-                                photoFilename = "auto.$manualPhotoType"
-                            )
+                        if (manualPhotoReady) {
+                            doSubmit()
                         } else {
                             pickManualPhoto(submitAfter = true)
                         }
@@ -521,7 +510,7 @@ fun GroupSignDialog(
                         color = SignColors.Danger
                     )
                     r.isPhoto -> Text(
-                        text = "该群签名为拍照签到，需要先从相册选择一张本次签到的照片并上传。",
+                        text = "该群签名为拍照签到，请先从本地图库选择照片；选图后不会提前上传，提交瞬间才现场生成新凭证上传。",
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
                         color = CxColors.TextPrimary
@@ -631,13 +620,13 @@ fun GroupSignDialog(
                 accent = SignColors.Rose,
                 trailing = {
                     CxChip(
-                        text = if (manualPhotoId.isNotBlank()) "已准备" else "未选择",
-                        color = if (manualPhotoId.isNotBlank()) SignColors.Success else SignColors.Rose
+                        text = if (manualPhotoReady) "已选择" else "未选择",
+                        color = if (manualPhotoReady) SignColors.Success else SignColors.Rose
                     )
                 }
             ) {
                 Text(
-                    "这里的照片只用于本次手动群聊签到，不会使用或修改自动页默认设置；关闭弹窗后需要重新选择。",
+                    "这里的照片只用于本次手动群聊签到，不会使用或修改自动页默认设置；关闭弹窗后需要重新选择。选图阶段只记本地路径，提交时才现场上传生成新凭证。",
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                     color = CxColors.TextTertiary
@@ -648,7 +637,7 @@ fun GroupSignDialog(
                     color = CxColors.Surface,
                     border = BorderStroke(
                         1.dp,
-                        if (manualPhotoId.isNotBlank()) SignColors.Success.copy(alpha = 0.40f) else CxColors.Border
+                        if (manualPhotoReady) SignColors.Success.copy(alpha = 0.40f) else CxColors.Border
                     )
                 ) {
                     Row(
@@ -659,16 +648,16 @@ fun GroupSignDialog(
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                text = if (manualPhotoId.isNotBlank()) "照片已就绪，可直接提交" else "尚未选择照片",
+                                text = if (manualPhotoReady) "照片已就绪，可直接提交" else "尚未选择照片",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = if (manualPhotoId.isNotBlank()) SignColors.Success else SignColors.Warning,
+                                color = if (manualPhotoReady) SignColors.Success else SignColors.Warning,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (manualPhotoId.isNotBlank()) {
-                                    "objectId ${manualPhotoId.take(18)}${if (manualPhotoId.length > 18) "…" else ""}"
+                                text = if (manualPhotoReady) {
+                                    "提交时现场生成新凭证上传"
                                 } else {
                                     "本次手动签到有效，关闭弹窗后不保留"
                                 },
@@ -680,9 +669,9 @@ fun GroupSignDialog(
                             Spacer(Modifier.height(2.dp))
                             CxSecondaryButton(
                                 text = when {
-                                    photoBusy -> "上传中..."
-                                    manualPhotoId.isNotBlank() -> "更换照片"
-                                    else -> "从相册选择照片"
+                                    photoBusy -> "选择中..."
+                                    manualPhotoReady -> "更换照片"
+                                    else -> "从本地图库选择照片"
                                 },
                                 onClick = { pickManualPhoto(submitAfter = false) },
                                 enabled = !busy,

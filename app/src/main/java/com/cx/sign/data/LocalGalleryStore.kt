@@ -52,9 +52,7 @@ data class GalleryImportResult(
     val added: Int,
     val failed: Int,
     /** 导入时因超过 50KB 而被自动压缩的图片数量 */
-    val compressed: Int = 0,
-    /** 本次成功导入的图库图片对象（按导入顺序），供导入后自动预上传云盘 */
-    val importedImages: List<LocalGalleryImage> = emptyList()
+    val compressed: Int = 0
 )
 
 /**
@@ -185,16 +183,13 @@ class LocalGalleryStore(private val ctx: Context) {
             added++
         }
         if (imported.isNotEmpty()) {
-            var saved: List<LocalGalleryImage> = imported
             update { st ->
                 // 重新检查图集有效性，避免导入期间图集被删除
                 val validAlbum = targetAlbum.takeIf { id -> st.albums.any { it.id == id } }.orEmpty()
-                saved = imported.map { it.copy(albumId = validAlbum) }
-                st.copy(images = st.images + saved)
+                st.copy(images = st.images + imported.map { it.copy(albumId = validAlbum) })
             }
-            return GalleryImportResult(added, failed, compressed, saved)
         }
-        return GalleryImportResult(added, failed, compressed, imported)
+        return GalleryImportResult(added, failed, compressed)
     }
 
     /**

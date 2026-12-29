@@ -338,19 +338,6 @@ data class AutoSignConfig(
         return Triple(defaultCourse.locLat, defaultCourse.locLng, defaultCourse.locText)
     }
 
-    /**
-     * 指定地点签到（二维码/签到码/手势）使用的独立位置：
-     * 本时间段独立指定地点 > 默认指定地点 > 课程位置签到地点（兜底）。
-     */
-    fun designatedLocationFor(slot: AutoSignSlot?): Triple<String, String, String> {
-        val cs = courseSettingsFor(slot)
-        if (cs.hasSpecLocation) return Triple(cs.specLocLat, cs.specLocLng, cs.specLocText)
-        if (defaultCourse.hasSpecLocation) {
-            return Triple(defaultCourse.specLocLat, defaultCourse.specLocLng, defaultCourse.specLocText)
-        }
-        return courseLocationFor(slot)
-    }
-
     /** 群位置签到地点：本时间段群地点 > 默认群地点 > 课程位置签到地点。 */
     fun groupLocationFor(slot: AutoSignSlot?): Triple<String, String, String> {
         val gs = groupSettingsFor(slot)
@@ -505,16 +492,6 @@ object AutoSignSchedule {
     fun formatMinute(minute: Int): String {
         val m = minute.coerceIn(0, 24 * 60)
         return "%02d:%02d".format(m / 60, m % 60)
-    }
-
-    fun parseTime(text: String): Int? {
-        val s = text.trim().replace('：', ':')
-        val parts = s.split(':')
-        if (parts.size != 2) return null
-        val h = parts[0].trim().toIntOrNull() ?: return null
-        val m = parts[1].trim().toIntOrNull() ?: return null
-        if (h !in 0..23 || m !in 0..59) return null
-        return h * 60 + m
     }
 
     fun slotRangeText(slot: AutoSignSlot): String {

@@ -29,9 +29,10 @@ import javax.crypto.spec.SecretKeySpec
  *   全部取自同一份账号档案，严格自洽。
  */
 object DeviceIdentity {
-    // R6：与手机上官方学习通 7.0.6(10997, agentCode 343) 对齐，UA 与设备信息 JSON 共用同一组常量
-    const val APP_VER = "7.0.6"
-    const val STUDY_UA_VERSION = "ChaoXingStudy_3_7.0.6_android_phone_10997_343"
+    // 对齐官方学习通 7.1.0(12181143, agentCode 343) 的 UA 与设备信息 JSON 共用常量；
+    // 升级后如官方抓包显示 agentCode/构建号变化，只需同步这一组常量
+    const val APP_VER = "7.1.0"
+    const val STUDY_UA_VERSION = "ChaoXingStudy_3_7.1.0_android_phone_12181143_343"
     private const val FALLBACK_CHROME_VERSION = "83.0.4103.106"
     private const val DEVICE_CODE_KEY = "QrCbNY@MuK1X8HGw"
 
